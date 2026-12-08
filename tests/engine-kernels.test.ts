@@ -132,3 +132,59 @@ describe("WGSL shader generator, live probe, and hybrid engine bisection", () =>
     engine.destroy();
   });
 });
+
+import { ClausePriorityScheduler } from "../src/engine/scheduler";
+import type { DocumentClause } from "../src/g2p/segmenter";
+
+describe("ClausePriorityScheduler (jumps, export backfill, invalidation, CPU RTF guard)", () => {
+  it("reprioritizes immediately on paragraph jump and backfills skipped clauses in document order for export", () => {
+    const clauses: DocumentClause[] = Array.from({ length: 50 }, (_, i) => ({
+      clauseId: i,
+      paragraphIndex: i,
+      text: `Paragraph ${i}.`,
+      startOffset: i * 15,
+      endOffset: i * 15 + 12,
+    }));
+
+    const sched = new ClausePriorityScheduler("webgpu-f16", 4);
+    sched.setDocument(clauses);
+
+    // Synthesize paragraphs 0..2
+    expect(sched.nextClauseToSynthesize()?.paragraphIndex).toBe(0);
+    sched.markCached(0);
+    expect(sched.nextClauseToSynthesize()?.paragraphIndex).toBe(1);
+    sched.markCached(1);
+    expect(sched.nextClauseToSynthesize()?.paragraphIndex).toBe(2);
+    sched.markCached(2);
+
+    // User jumps to paragraph 35: skipped paragraphs 3..34 are canceled from lookahead
+    const jumped = sched.jumpToParagraph(35);
+    expect(jumped.clauseIndex).toBe(35);
+    expect(sched.nextClauseToSynthesize()?.paragraphIndex).toBe(35);
+    sched.markCached(35);
+
+    // Full export asks for all missing clauses (3..34 and 36..49) in strict document order
+    const missing = sched.missingClausesForFullExport();
+    expect(missing.map((c) => c.clauseId)).toEqual([
+      ...Array.from({ length: 32 }, (_, k) => k + 3),
+      ...Array.from({ length: 14 }, (_, k) => k + 36),
+    ]);
+
+    // Changing voice/speed invalidates cached recording while preserving cursor at paragraph 35
+    sched.invalidateRecording(true);
+    expect(sched.getSnapshot().cachedClauseIds.size).toBe(0);
+    expect(sched.nextClauseToSynthesize()?.paragraphIndex).toBe(35);
+  });
+
+  it("activates pre-buffering guard when WASM SIMD CPU fallback runs below 1.0x real-time", () => {
+    const sched = new ClausePriorityScheduler("wasm-simd", 2);
+    const slow = sched.recordTiming(1.0, 2500); // 0.4x RTF
+    expect(slow.rtf).toBeLessThan(1.0);
+    expect(slow.needsPrebuffer).toBe(true);
+
+    const fastGpu = new ClausePriorityScheduler("webgpu-f16", 4);
+    const fast = fastGpu.recordTiming(1.0, 120); // ~8.3x RTF
+    expect(fast.rtf).toBeGreaterThan(5.0);
+    expect(fast.needsPrebuffer).toBe(false);
+  });
+});

@@ -10,6 +10,8 @@ import {
   quantizePerChannelInt8,
   serializeKokoBinary,
 } from "../src/engine/format";
+import { MemoryRecordingStore, OpfsWorkspace } from "../src/storage/opfs";
+import { assembleWavBlob, buildWavHeader, float32ToInt16Pcm } from "../src/storage/wav";
 
 describe(".koko binary format", () => {
   it("round-trips INT8, FP16, and FP32 tensors with 256-byte alignment", () => {
@@ -83,5 +85,47 @@ describe(".koko binary format", () => {
     const voiceF32 = float16ToFloat32Array(voicePackF16);
     expect(voiceF32.length).toBe(510 * 32);
     expect(voiceF32.every((v) => Number.isFinite(v))).toBe(true);
+  });
+});
+
+describe("OPFS storage degradation and zero-copy WAV assembly", () => {
+  it("degrades cleanly to live-streaming-only mode when OPFS throws SecurityError in private browsing", async () => {
+    const workspace = new OpfsWorkspace();
+    await workspace.init(async () => {
+      throw new DOMException("Storage access denied in private mode", "SecurityError");
+    });
+
+    expect(workspace.isPersistent).toBe(false);
+    expect(workspace.unavailableReason).toMatch(/restricted|SecurityError|denied/i);
+    // Writing chunks is a safe no-op without throwing
+    await expect(workspace.writeClausePcm16(0, new Uint8Array([1, 2, 3, 4]))).resolves.toBeUndefined();
+    await expect(workspace.getOrderedClauseParts([0])).rejects.toThrow(/restricted|unavailable/i);
+  });
+
+  it("assembles a valid 24 kHz 16-bit mono RIFF WAV blob across ordered clause chunks", async () => {
+    const store = new MemoryRecordingStore();
+    const c0 = float32ToInt16Pcm(new Float32Array([0.0, 0.5, -0.5, 1.0]));
+    const c1 = float32ToInt16Pcm(new Float32Array([-1.0, 0.25, -0.25, 0.0]));
+    await store.writeClausePcm16(1, c1);
+    await store.writeClausePcm16(0, c0);
+
+    expect(store.cachedClauseIds()).toEqual([0, 1]);
+    const { parts, totalBytes } = await store.getOrderedClauseParts([0, 1]);
+    expect(totalBytes).toBe(16);
+
+    const header = buildWavHeader(totalBytes, 24000, 1, 16);
+    const dv = new DataView(header.buffer);
+    expect(new TextDecoder().decode(header.subarray(0, 4))).toBe("RIFF");
+    expect(dv.getUint32(4, true)).toBe(36 + totalBytes);
+    expect(new TextDecoder().decode(header.subarray(8, 12))).toBe("WAVE");
+    expect(dv.getUint16(20, true)).toBe(1); // PCM
+    expect(dv.getUint16(22, true)).toBe(1); // Mono
+    expect(dv.getUint32(24, true)).toBe(24000); // 24 kHz
+    expect(dv.getUint16(34, true)).toBe(16); // 16-bit
+    expect(dv.getUint32(40, true)).toBe(totalBytes);
+
+    const wavBlob = assembleWavBlob(parts, totalBytes, 24000);
+    expect(wavBlob.type).toBe("audio/wav");
+    expect(wavBlob.size).toBe(44 + totalBytes);
   });
 });
