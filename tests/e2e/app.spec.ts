@@ -155,19 +155,55 @@ test.describe("Kokoro WebGPU TTS — End-to-End Flows", () => {
   test("degrades cleanly to live streaming when OPFS is restricted in private browsing", async ({
     page,
   }) => {
-    await page.addInitScript(() => {
-      if (navigator.storage) {
-        navigator.storage.getDirectory = async () => {
-          throw new DOMException("Private browsing restricts OPFS", "SecurityError");
-        };
-      }
-      // Patch worker-side OPFS via Worker wrapper is handled automatically when storage throws
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+
+    await page.route(/\/assets\/worker-.*\.js$/, async (route) => {
+      const response = await route.fetch();
+      const body = await response.text();
+      const patch = `if (self.navigator && self.navigator.storage) { self.navigator.storage.getDirectory = async () => { throw new DOMException("Private browsing restricts OPFS", "SecurityError"); }; }\n`;
+      await route.fulfill({
+        status: response.status(),
+        headers: response.headers(),
+        body: patch + body,
+      });
     });
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
-    // Verify main page renders cleanly without errors even under restricted storage
-    await expect(page.getByTestId("text-editor")).toBeVisible();
+    await expect(page.getByTestId("opfs-degraded-note")).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("download-btn")).toBeDisabled();
+
+    await page.getByTestId("load-engine-btn").click();
+    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("download-btn")).toBeDisabled();
+
+    await page.getByTestId("speak-btn").click();
+    await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 10_000 });
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("downloads a valid WAV even when Download Audio is clicked before Speak", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/");
+    await page.getByTestId("load-engine-btn").click();
+    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 15_000 });
+
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByTestId("download-btn").click();
+    const download = await downloadPromise;
+    const dlPath = await download.path();
+    expect(dlPath).toBeTruthy();
+    const wavBytes = await readFile(dlPath!);
+    expect(wavBytes.subarray(0, 4).toString("ascii")).toBe("RIFF");
+    expect(wavBytes.subarray(8, 12).toString("ascii")).toBe("WAVE");
+    expect(wavBytes.length).toBeGreaterThan(44);
+    expect(pageErrors).toEqual([]);
   });
 
   test("collapses cleanly to fixed mobile bottom bar and slide-up Controls sheet at 390x844", async ({

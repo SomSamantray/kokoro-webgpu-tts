@@ -1,11 +1,8 @@
-// Off-main-thread 24 kHz streaming PCM ring buffer AudioWorkletProcessor.
-// Receives Float32Array chunks directly from the synthesis Web Worker via
-// a transferred MessagePort so UI scrolling and rendering never stutter audio.
-
 class PcmPlayerProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.queue = [];
+    this.queueHead = 0;
     this.currentChunk = null;
     this.currentOffset = 0;
     this.paused = false;
@@ -13,6 +10,8 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
     this.playedSamples = 0;
     this.activeClauseId = -1;
     this.lastReportedClauseId = -1;
+    this.lastReportedDrained = true;
+    this.lastReportedPlayed = 0;
     this.reportCounter = 0;
     this.workerPort = null;
 
@@ -35,6 +34,7 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
         const samples = msg.samples instanceof Float32Array ? msg.samples : new Float32Array(msg.samples);
         this.queue.push({ clauseId: msg.clauseId, samples });
         this.totalBufferedSamples += samples.length;
+        this.lastReportedDrained = false;
         break;
       }
       case "pause":
@@ -45,14 +45,13 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
         break;
       case "flush":
         this.queue = [];
+        this.queueHead = 0;
         this.currentChunk = null;
         this.currentOffset = 0;
         this.totalBufferedSamples = 0;
         this.activeClauseId = -1;
         this.lastReportedClauseId = -1;
-        break;
-      case "reset-clock":
-        this.playedSamples = msg.playedSamples || 0;
+        this.lastReportedDrained = true;
         break;
       default:
         break;
@@ -73,11 +72,15 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
 
     while (writeIdx < len) {
       if (!this.currentChunk) {
-        if (this.queue.length === 0) {
+        if (this.queueHead >= this.queue.length) {
           outChannel.fill(0, writeIdx);
           break;
         }
-        this.currentChunk = this.queue.shift();
+        this.currentChunk = this.queue[this.queueHead++];
+        if (this.queueHead > 32 && this.queueHead * 2 >= this.queue.length) {
+          this.queue = this.queue.slice(this.queueHead);
+          this.queueHead = 0;
+        }
         this.currentOffset = 0;
         this.activeClauseId = this.currentChunk.clauseId;
       }
@@ -87,7 +90,9 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
       const needed = len - writeIdx;
       const copyCount = available < needed ? available : needed;
 
-      outChannel.set(src.subarray(this.currentOffset, this.currentOffset + copyCount), writeIdx);
+      for (let i = 0; i < copyCount; i++) {
+        outChannel[writeIdx + i] = src[this.currentOffset + i];
+      }
       this.currentOffset += copyCount;
       writeIdx += copyCount;
       this.totalBufferedSamples = Math.max(0, this.totalBufferedSamples - copyCount);
@@ -99,16 +104,29 @@ class PcmPlayerProcessor extends AudioWorkletProcessor {
       }
     }
 
+    const drained = !this.currentChunk && this.queueHead >= this.queue.length;
+    const stateChanged =
+      this.activeClauseId !== this.lastReportedClauseId ||
+      drained !== this.lastReportedDrained ||
+      this.playedSamples !== this.lastReportedPlayed;
+
     this.reportCounter++;
-    if (this.activeClauseId !== this.lastReportedClauseId || this.reportCounter >= 30) {
+    if (
+      stateChanged &&
+      (this.activeClauseId !== this.lastReportedClauseId ||
+        drained !== this.lastReportedDrained ||
+        this.reportCounter >= 30)
+    ) {
       this.lastReportedClauseId = this.activeClauseId;
+      this.lastReportedDrained = drained;
+      this.lastReportedPlayed = this.playedSamples;
       this.reportCounter = 0;
       this.port.postMessage({
         type: "progress",
         activeClauseId: this.activeClauseId,
         playedSamples: this.playedSamples,
         bufferedSamples: this.totalBufferedSamples,
-        drained: !this.currentChunk && this.queue.length === 0,
+        drained,
       });
     }
 

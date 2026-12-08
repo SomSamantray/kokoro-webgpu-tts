@@ -20,12 +20,7 @@ export class MemoryDictCache implements DictCache {
   }
 }
 
-export function primaryLanguageOf(lang: LanguageCode): PrimaryLanguage {
-  if (lang === "en-us" || lang === "en-gb") return "en";
-  return lang;
-}
-
-export function parseCompactTsvDict(bytes: Uint8Array): Map<string, string> {
+function parseCompactTsvDict(bytes: Uint8Array): Map<string, string> {
   const text = new TextDecoder().decode(bytes);
   const map = new Map<string, string>();
   for (const line of text.split("\n")) {
@@ -45,15 +40,6 @@ export class BrowserG2PManager {
     this.cache = cache;
   }
 
-  hasLoadedExternalDict(lang: PrimaryLanguage): boolean {
-    return this.dicts.has(lang);
-  }
-
-  /**
-   * Lazily fetches and caches an optional external permissive dictionary pack
-   * for English (CMUdict) or Mandarin (Unihan/pypinyin). Hindi uses compact
-   * built-in Devanagari rules and requires zero external dictionary download.
-   */
   async loadLanguagePack(
     lang: PrimaryLanguage,
     url: string | null,

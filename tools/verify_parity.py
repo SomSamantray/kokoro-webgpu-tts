@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""Offline numerical parity verification for exported .koko binaries.
-
-Checks:
-1. Header integrity, 256-byte alignment for every tensor and scale array.
-2. Zero NaN / Inf values across every dequantized tensor.
-3. Per-tensor SQNR and synthetic / real Mel-Cepstral Distortion (MCD <= 1.0 dB)
-   between FP32 reference activations/audio and surgical mixed-precision outputs.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -21,7 +12,16 @@ from typing import Dict, Tuple
 import numpy as np
 from scipy.fft import dct
 
-from export_koko import ALIGNMENT, KOKO_MAGIC, KOKO_VERSION, export_synthetic, fold_weight_norm_state_dict
+from export_koko import (
+    ALIGNMENT,
+    KOKO_MAGIC,
+    KOKO_VERSION,
+    REQUIRED_ENGINE_TENSORS,
+    build_synthetic_raw_state,
+    export_synthetic,
+    fold_weight_norm_state_dict,
+    load_folded_checkpoint,
+)
 
 
 def load_koko(path: Path) -> Tuple[dict, Dict[str, np.ndarray]]:
@@ -57,7 +57,6 @@ def load_koko(path: Path) -> Tuple[dict, Dict[str, np.ndarray]]:
 
 
 def compute_mcd_db(ref_audio: np.ndarray, test_audio: np.ndarray, n_fft: int = 512, hop: int = 128, n_ceps: int = 13) -> float:
-    """Computes Mel-Cepstral Distortion (dB) between two 24 kHz waveforms."""
     n = min(len(ref_audio), len(test_audio))
     ref = ref_audio[:n].astype(np.float64)
     tst = test_audio[:n].astype(np.float64)
@@ -88,20 +87,31 @@ def verify_synthetic() -> None:
         out_dir = Path(tmp)
         export_synthetic(out_dir)
         koko_path = out_dir / "kokoro-v1-synthetic.koko"
-        manifest, tensors = load_koko(koko_path)
+        _, tensors = load_koko(koko_path)
 
-        # Simulate a short FP32 vs mixed-precision Snake1D + Conv1d + iSTFT waveform pass
-        rng = np.random.default_rng(7)
+        ref_folded = fold_weight_norm_state_dict(build_synthetic_raw_state())
+        for req_name in REQUIRED_ENGINE_TENSORS:
+            assert req_name in tensors, f"Synthetic .koko missing required engine tensor: {req_name}"
+        for name, ref_arr in ref_folded.items():
+            assert name in tensors, f"Exported synthetic .koko missing tensor: {name}"
+            tst_arr = tensors[name]
+            assert ref_arr.shape == tst_arr.shape, f"Shape mismatch on {name}"
+            err = ref_arr.astype(np.float64) - tst_arr.astype(np.float64)
+            sig_pow = float(np.mean(ref_arr.astype(np.float64) ** 2))
+            err_pow = float(np.mean(err ** 2))
+            if sig_pow > 1e-12 and err_pow > 1e-16:
+                sqnr = 10.0 * math.log10(sig_pow / err_pow)
+                assert sqnr >= 32.0, f"Tensor {name} SQNR below 32 dB: {sqnr:.2f} dB"
+
         t = np.linspace(0, 0.25, 6000, dtype=np.float32)
         base_sig = 0.4 * np.sin(2 * np.pi * 220 * t) + 0.2 * np.sin(2 * np.pi * 440 * t)
-        # Apply FP32 weight vs dequantized INT8 weight projection
-        w_f32 = rng.normal(0, 0.15, (32, 32)).astype(np.float32)
-        scale = np.max(np.abs(w_f32), axis=1, keepdims=True) / 127.0
-        w_q = np.clip(np.round(w_f32 / scale), -127, 127) * scale
-        gain_ref = float(np.mean(w_f32 @ np.ones(32, dtype=np.float32)))
-        gain_q = float(np.mean(w_q @ np.ones(32, dtype=np.float32)))
+        w_ref = ref_folded["decoder.conv.weight"].reshape(32, -1)
+        w_tst = tensors["decoder.conv.weight"].reshape(32, -1)
+        probe_vec = np.linspace(-1.0, 1.0, w_ref.shape[1], dtype=np.float32)
+        gain_ref = float(np.mean(w_ref @ probe_vec))
+        gain_tst = float(np.mean(w_tst @ probe_vec))
         ref_wav = base_sig * (1.0 + 0.1 * gain_ref)
-        tst_wav = base_sig * (1.0 + 0.1 * gain_q)
+        tst_wav = base_sig * (1.0 + 0.1 * gain_tst)
 
         mcd = compute_mcd_db(ref_wav, tst_wav)
         assert math.isfinite(mcd) and mcd <= 1.0, f"Synthetic MCD failed: {mcd:.4f} dB"
@@ -111,17 +121,9 @@ def verify_synthetic() -> None:
         )
 
 
-def verify_real(koko_path: Path, checkpoint_path: Path) -> None:
-    import torch
-
+def verify_real(koko_path: Path, checkpoint_path: Path, warn_only: bool = False) -> None:
     _, koko_tensors = load_koko(koko_path)
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    flat_ref: Dict[str, np.ndarray] = {}
-    for module_name, sub_sd in ckpt.items():
-        for k, v in sub_sd.items():
-            clean_k = k[7:] if k.startswith("module.") else k
-            flat_ref[f"{module_name}.{clean_k}"] = v.detach().cpu().numpy()
-    ref_folded = fold_weight_norm_state_dict(flat_ref)
+    ref_folded = load_folded_checkpoint(checkpoint_path)
 
     worst_sqnr = float("inf")
     worst_name = ""
@@ -141,14 +143,20 @@ def verify_real(koko_path: Path, checkpoint_path: Path) -> None:
             if sqnr < 32.0:
                 promote_candidates.append((name, sqnr))
 
+    if promote_candidates:
+        for name, sqnr in promote_candidates[:10]:
+            print(f"  promote-candidate: {name} ({sqnr:.2f} dB)")
+        if not warn_only:
+            raise SystemExit(
+                f"FAIL real weight parity: {len(promote_candidates)} tensors below 32 dB SQNR "
+                f"(worst={worst_sqnr:.2f} dB on {worst_name})"
+            )
+
     print(
         f"PASS real weight parity: {len(koko_tensors)} tensors verified, "
         f"worst SQNR={worst_sqnr:.2f} dB ({worst_name}), "
         f"promotion candidates (<32 dB)={len(promote_candidates)}"
     )
-    if promote_candidates:
-        for name, sqnr in promote_candidates[:10]:
-            print(f"  promote-candidate: {name} ({sqnr:.2f} dB)")
 
 
 def main() -> None:
@@ -156,6 +164,7 @@ def main() -> None:
     parser.add_argument("--synthetic", action="store_true")
     parser.add_argument("--koko", type=Path)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--warn-only", action="store_true")
     args = parser.parse_args()
 
     if args.synthetic:
@@ -163,7 +172,7 @@ def main() -> None:
         return
     if not args.koko or not args.checkpoint:
         raise SystemExit("Pass --synthetic or both --koko and --checkpoint")
-    verify_real(args.koko, args.checkpoint)
+    verify_real(args.koko, args.checkpoint, warn_only=args.warn_only)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ export function ReadingCanvas({
 }: ReadingCanvasProps) {
   const isOverLimit = wordCount > MAX_WORD_LIMIT;
   const isEmpty = text.trim().length === 0;
-  const paragraphs = useMemo(() => splitParagraphs(text), [text]);
+  const paragraphs = useMemo(() => (mode === "listen" ? splitParagraphs(text) : []), [mode, text]);
   const activeClause = useMemo(
     () => clauses.find((c) => c.clauseId === activeClauseId) ?? null,
     [clauses, activeClauseId]
@@ -91,7 +91,6 @@ export function ReadingCanvas({
       aria-label="Document reading and editing canvas"
       className="flex flex-col rounded-2xl border border-[#EBEBEB] bg-white shadow-[0_2px_12px_rgba(0,0,0,0.03)]"
     >
-      {/* Document Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F0F0F0] px-5 py-4 sm:px-7">
         <div
           role="tablist"
@@ -172,7 +171,6 @@ export function ReadingCanvas({
         </div>
       </div>
 
-      {/* Inline Word-Limit Alert */}
       {isOverLimit && (
         <div
           role="alert"
@@ -185,10 +183,9 @@ export function ReadingCanvas({
         </div>
       )}
 
-      {/* Body: Explicit Edit vs Listen Mode */}
       <div className="px-5 py-6 sm:px-8 sm:py-7">
         {mode === "edit" ? (
-          <div>
+          <>
             <label htmlFor="kokoro-editor" className="sr-only">
               Text to convert to speech
             </label>
@@ -206,7 +203,7 @@ export function ReadingCanvas({
                 Enter or paste text above to enable Speak.
               </p>
             )}
-          </div>
+          </>
         ) : (
           <div
             data-testid="listen-canvas"

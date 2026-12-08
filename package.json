@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:wasm": "asc wasm/kokoro_simd.ts --target release --enable simd --optimize --exportRuntime --outFile public/wasm/kokoro_simd.wasm --textFile public/wasm/kokoro_simd.wat",
+    "build:wasm": "asc wasm/kokoro_simd.ts --target release --enable simd --optimize --exportRuntime --outFile public/wasm/kokoro_simd.wasm",
     "dev": "vite",
     "build": "pnpm run build:wasm && tsc --noEmit && vite build",
     "preview": "vite preview --port 4173",

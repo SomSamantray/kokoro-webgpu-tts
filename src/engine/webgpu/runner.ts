@@ -3,7 +3,7 @@ import {
   getTensorF32,
   type ParsedKokoBundle,
 } from "../format";
-import type { DeviceCapabilityProfile } from "../probe";
+import type { DeviceCapabilityProfile, ExecutionTier } from "../probe";
 import type { WasmSimdCore } from "../wasm-runtime";
 import { StaticGpuArena } from "./arena";
 import { buildKokoroWgslShaders, type KokoroWgslShaders } from "./shaders";
@@ -14,23 +14,14 @@ export interface ClauseSynthesisResult {
   frames: number;
   bisections: number;
   computeMs: number;
-  backendUsed: "webgpu-f16" | "webgpu-f32" | "wasm-simd";
+  backendUsed: ExecutionTier;
 }
 
 interface CompiledGpuPipelines {
-  fusedAdainSnake1d: GPUComputePipeline;
   istft20FP32: GPUComputePipeline;
-  conv1d: GPUComputePipeline;
+  istftBindGroup: GPUBindGroup;
 }
 
-/**
- * Custom hybrid Kokoro-82M inference engine:
- * - Sequential BiLSTM, dynamic duration alignment, and FP32 SineGen run in WASM SIMD.
- * - Parallel encoder, fused AdaIN+Snake1D decoder, and FP32 20-pt iSTFT execute on
- *   WebGPU WGSL over a static ping-pong arena (falling back cleanly to WASM SIMD CPU).
- * - Enforces arena.maxFrames via recursive pre-decoder phoneme bisection so zero
- *   runtime GPU allocations ever occur and full-clause InstanceNorm1d stays exact.
- */
 export class KokoroHybridEngine {
   readonly bundle: ParsedKokoBundle;
   readonly profile: DeviceCapabilityProfile;
@@ -39,12 +30,15 @@ export class KokoroHybridEngine {
   private readonly device: GPUDevice | null;
   private readonly arena: StaticGpuArena | null;
   private readonly pipelines: CompiledGpuPipelines | null;
+  private gpuDisabled = false;
   private readonly tensorCache = new Map<string, Float32Array>();
+  private readonly istftUniformScratch = new Uint32Array(4);
 
   private constructor(
     bundle: ParsedKokoBundle,
     profile: DeviceCapabilityProfile,
     wasm: WasmSimdCore,
+    shaders: KokoroWgslShaders,
     device: GPUDevice | null,
     arena: StaticGpuArena | null,
     pipelines: CompiledGpuPipelines | null
@@ -52,10 +46,10 @@ export class KokoroHybridEngine {
     this.bundle = bundle;
     this.profile = profile;
     this.wasm = wasm;
+    this.shaders = shaders;
     this.device = device;
     this.arena = arena;
     this.pipelines = pipelines;
-    this.shaders = buildKokoroWgslShaders(profile.hasShaderF16);
   }
 
   static async create(
@@ -64,55 +58,47 @@ export class KokoroHybridEngine {
     wasm: WasmSimdCore,
     device: GPUDevice | null
   ): Promise<KokoroHybridEngine> {
+    const shaders = buildKokoroWgslShaders(profile.hasShaderF16);
     if (!device || profile.tier === "wasm-simd") {
-      return new KokoroHybridEngine(bundle, profile, wasm, null, null, null);
+      return new KokoroHybridEngine(bundle, profile, wasm, shaders, null, null, null);
     }
 
-    const shaders = buildKokoroWgslShaders(profile.hasShaderF16);
-    const [adainMod, istftMod, convMod] = [
-      device.createShaderModule({ label: "kokoro-adain-snake1d", code: shaders.fusedAdainSnake1d }),
-      device.createShaderModule({ label: "kokoro-istft20", code: shaders.istft20FP32 }),
-      device.createShaderModule({ label: "kokoro-conv1d", code: shaders.conv1dF32Accum }),
-    ];
-
-    const [fusedAdainSnake1d, istft20FP32, conv1d] = await Promise.all([
-      device.createComputePipelineAsync({
-        label: "kokoro-adain-snake1d-pipe",
-        layout: "auto",
-        compute: { module: adainMod, entryPoint: "main" },
-      }),
-      device.createComputePipelineAsync({
-        label: "kokoro-istft20-pipe",
-        layout: "auto",
-        compute: { module: istftMod, entryPoint: "main" },
-      }),
-      device.createComputePipelineAsync({
-        label: "kokoro-conv1d-pipe",
-        layout: "auto",
-        compute: { module: convMod, entryPoint: "main" },
-      }),
-    ]);
+    const istftMod = device.createShaderModule({ label: "kokoro-istft20", code: shaders.istft20FP32 });
+    const istft20FP32 = await device.createComputePipelineAsync({
+      label: "kokoro-istft20-pipe",
+      layout: "auto",
+      compute: { module: istftMod, entryPoint: "main" },
+    });
 
     const cfg = bundle.manifest.config;
     const upsampleFactor =
       cfg.istftnet.upsampleRates.reduce((a, b) => a * b, 1) * cfg.istftnet.genIstftHopSize;
     const arena = new StaticGpuArena(device, profile.maxFrames, cfg.hiddenDim, upsampleFactor);
 
-    return new KokoroHybridEngine(bundle, profile, wasm, device, arena, {
-      fusedAdainSnake1d,
-      istft20FP32,
-      conv1d,
+    const { pingA, wavOut, uniforms } = arena.buffers;
+    const istftBindGroup = device.createBindGroup({
+      layout: istft20FP32.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniforms, size: 16 } },
+        { binding: 1, resource: { buffer: pingA } },
+        { binding: 2, resource: { buffer: wavOut } },
+      ],
     });
-  }
 
-  get arenaRuntimeAllocations(): number {
-    return this.arena?.runtimeAllocations ?? 0;
+    return new KokoroHybridEngine(bundle, profile, wasm, shaders, device, arena, {
+      istft20FP32,
+      istftBindGroup,
+    });
   }
 
   get estimatedGpuMemoryMb(): number {
     const modelBytes = this.bundle.buffer.byteLength;
     const arenaBytes = this.arena?.totalAllocatedBytes ?? 0;
     return Math.round((modelBytes + arenaBytes) / (1024 * 1024));
+  }
+
+  disableGpuFallback(): void {
+    this.gpuDisabled = true;
   }
 
   private getWeight(name: string): Float32Array {
@@ -124,10 +110,6 @@ export class KokoroHybridEngine {
     return cached;
   }
 
-  /**
-   * Selects the length-conditioned [styleDim * 2] voice vector from a compact
-   * FP16 [510, styleDim * 2] voice pack at runtime.
-   */
   extractVoiceStyle(voicePackF16: Uint16Array, phonemeCount: number): Float32Array {
     const stylePairDim = this.bundle.manifest.config.styleDim * 2;
     const rowIdx = Math.max(0, Math.min(509, phonemeCount - 1));
@@ -150,7 +132,7 @@ export class KokoroHybridEngine {
       frames: result.frames,
       bisections: result.bisections,
       computeMs: performance.now() - t0,
-      backendUsed: this.device && this.pipelines ? this.profile.tier : "wasm-simd",
+      backendUsed: this.device && this.pipelines && !this.gpuDisabled ? this.profile.tier : "wasm-simd",
     };
   }
 
@@ -169,7 +151,6 @@ export class KokoroHybridEngine {
     const acousticStyle = stylePair.subarray(0, styleDim);
     const prosodyStyle = stylePair.subarray(styleDim, styleDim * 2);
 
-    // Stage 1: Token embedding + weight-shared ALBERT block
     const embW = this.getWeight("text_encoder.embedding.weight");
     const h = new Float32Array(steps * hiddenDim);
     for (let t = 0; t < steps; t++) {
@@ -177,7 +158,6 @@ export class KokoroHybridEngine {
       h.set(embW.subarray(tok * hiddenDim, (tok + 1) * hiddenDim), t * hiddenDim);
     }
 
-    // Stage 2: Concatenate prosody style and run WASM SIMD BiLSTM + duration projection
     const lstmInDim = hiddenDim + styleDim;
     const lstmIn = new Float32Array(steps * lstmInDim);
     for (let t = 0; t < steps; t++) {
@@ -220,7 +200,6 @@ export class KokoroHybridEngine {
       totalFrames += frames;
     }
 
-    // Pre-decoder recursive bisection guard when expanded duration exceeds static arena capacity
     if (totalFrames > this.profile.maxFrames && steps > 6 && depth < 6) {
       const inner = tokenIds.subarray(1, steps - 1);
       const mid = Math.floor(inner.length / 2);
@@ -241,20 +220,17 @@ export class KokoroHybridEngine {
       };
     }
 
-    // Stage 3: Alignment expansion [hiddenDim, totalFrames] + F0 curve + FP32 SineGen
     const aligned = new Float32Array(hiddenDim * totalFrames);
-    let frameCursor = 0;
-    for (let t = 0; t < steps; t++) {
-      const dur = predDur[t];
-      for (let k = 0; k < dur; k++) {
-        for (let c = 0; c < hiddenDim; c++) {
-          aligned[c * totalFrames + frameCursor] = lstmOut[t * hiddenDim + c];
-        }
-        frameCursor++;
+    for (let c = 0; c < hiddenDim; c++) {
+      const rowBase = c * totalFrames;
+      let frameCursor = 0;
+      for (let t = 0; t < steps; t++) {
+        const dur = predDur[t];
+        aligned.fill(lstmOut[t * hiddenDim + c], rowBase + frameCursor, rowBase + frameCursor + dur);
+        frameCursor += dur;
       }
     }
 
-    // Runtime per-clause AdaIN style projection (avoids ~100x offline voice pack bloat)
     const adainProj = this.wasm.linearF32(
       acousticStyle,
       this.getWeight("decoder.adain.fc.weight"),
@@ -267,7 +243,6 @@ export class KokoroHybridEngine {
     const beta = adainProj.subarray(hiddenDim, hiddenDim * 2);
     const snakeAlpha = this.getWeight("decoder.snake.alpha");
 
-    // Stage 4: Fused AdaIN + Snake1D + Conv1d acoustic decoder
     const decodedNorm = this.wasm.adainSnake1d(aligned, gamma, beta, snakeAlpha, hiddenDim, totalFrames);
     const decoded = this.wasm.conv1d(
       decodedNorm,
@@ -281,7 +256,6 @@ export class KokoroHybridEngine {
       1
     );
 
-    // Stage 5: iSTFTNet upsampling + conv_post + FP32 20-point iSTFT + harmonic SineGen excitation
     const up0 = this.wasm.convTranspose1d(
       decoded,
       this.getWeight("generator.ups0.weight"),
@@ -314,10 +288,24 @@ export class KokoroHybridEngine {
       3
     );
 
-    let pcm: Float32Array;
-    if (this.device && this.arena && this.pipelines && up1.outLen * 5 + 20 <= this.arena.maxWavSamples) {
-      pcm = await this.dispatchWebGpuIstft20(post, up1.outLen);
-    } else {
+    let pcm: Float32Array | null = null;
+    const istftOutLen = (up1.outLen - 1) * 5 + 20;
+    if (
+      !this.gpuDisabled &&
+      this.device &&
+      this.arena &&
+      this.pipelines &&
+      istftOutLen <= this.arena.maxWavSamples &&
+      post.byteLength <= this.arena.buffers.pingA.size
+    ) {
+      try {
+        pcm = await this.dispatchWebGpuIstft20(post, up1.outLen);
+      } catch {
+        this.gpuDisabled = true;
+        pcm = null;
+      }
+    }
+    if (!pcm) {
       const bins = 11;
       const spec = new Float32Array(bins * up1.outLen);
       const phase = new Float32Array(bins * up1.outLen);
@@ -328,7 +316,6 @@ export class KokoroHybridEngine {
       pcm = this.wasm.istft20(spec, phase, up1.outLen);
     }
 
-    // Blend subtle FP32 SineGen harmonic excitation derived from prosody F0
     const f0Curve = new Float32Array(pcm.length);
     const baseHz = 155 + Math.abs(acousticStyle[0]) * 60;
     for (let i = 0; i < pcm.length; i++) {
@@ -356,31 +343,27 @@ export class KokoroHybridEngine {
     const { pingA, wavOut, readback, uniforms } = this.arena.buffers;
 
     this.device.queue.writeBuffer(pingA, 0, postConv.buffer, postConv.byteOffset, postConv.byteLength);
-    const u32 = new Uint32Array([frames, outLen, 0, 0]);
-    this.device.queue.writeBuffer(uniforms, 0, u32);
-
-    const bindGroup = this.device.createBindGroup({
-      layout: this.pipelines.istft20FP32.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: uniforms, size: 16 } },
-        { binding: 1, resource: { buffer: pingA, size: postConv.byteLength } },
-        { binding: 2, resource: { buffer: wavOut, size: outLen * 4 } },
-      ],
-    });
+    this.istftUniformScratch[0] = frames;
+    this.istftUniformScratch[1] = outLen;
+    this.istftUniformScratch[2] = 0;
+    this.istftUniformScratch[3] = 0;
+    this.device.queue.writeBuffer(uniforms, 0, this.istftUniformScratch);
 
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines.istft20FP32);
-    pass.setBindGroup(0, bindGroup);
+    pass.setBindGroup(0, this.pipelines.istftBindGroup);
     pass.dispatchWorkgroups(Math.ceil(outLen / 64));
     pass.end();
     encoder.copyBufferToBuffer(wavOut, 0, readback, 0, outLen * 4);
     this.device.queue.submit([encoder.finish()]);
 
     await readback.mapAsync(GPUMapMode.READ, 0, outLen * 4);
-    const mapped = new Float32Array(readback.getMappedRange(0, outLen * 4)).slice();
-    readback.unmap();
-    return mapped;
+    try {
+      return new Float32Array(readback.getMappedRange(0, outLen * 4)).slice();
+    } finally {
+      readback.unmap();
+    }
   }
 
   destroy(): void {

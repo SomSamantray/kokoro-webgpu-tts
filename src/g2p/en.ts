@@ -1,4 +1,4 @@
-import { filterToKokoroVocab } from "./vocab";
+import { appendPunctuation, filterToKokoroVocab } from "./vocab";
 
 /**
  * Strictly permissive English G2P producing Kokoro-82M / Misaki IPA tokens
@@ -48,6 +48,7 @@ export function normalizeEnglishText(text: string): string {
     .replace(/\bCPU\b/g, "C P U")
     .replace(/\bTTS\b/g, "T T S")
     .replace(/\bAI\b/g, "A I")
+    .replace(/\b(\d{1,3}(?:,\d{3})+)\b/g, (_, n) => String(n).replace(/,/g, ""))
     .replace(/([$£])(\d+)(?:\.(\d{1,2}))?/g, (_, sym, whole, frac) => {
       const unit = sym === "$" ? "dollar" : "pound";
       const sub = sym === "$" ? "cent" : "pence";
@@ -64,17 +65,18 @@ export function normalizeEnglishText(text: string): string {
       if (m < 10) return `${intToWords(h)} oh ${intToWords(m)}`;
       return `${intToWords(h)} ${intToWords(m)}`;
     })
-    .replace(/\b(1[1-9]|20)(\d{2})\b/g, (_, hi, lo) => {
-      const loNum = Number(lo);
-      if (loNum === 0) return `${intToWords(Number(hi))} hundred`;
-      if (loNum < 10) return `${intToWords(Number(hi))} oh ${intToWords(loNum)}`;
-      return `${intToWords(Number(hi))} ${intToWords(loNum)}`;
-    })
     .replace(/\b(\d+)\.(\d+)\b/g, (_, a, b) => {
       const digits = String(b).split("").map((d) => ONES[Number(d)] ?? d).join(" ");
       return `${intToWords(Number(a))} point ${digits}`;
     })
     .replace(/\b(\d+)%/g, (_, n) => `${intToWords(Number(n))} percent`)
+    .replace(/\b(1[1-9]|20)(\d{2})\b/g, (_, hi, lo) => {
+      const loNum = Number(lo);
+      if (hi === "20" && loNum === 0) return "two thousand";
+      if (loNum === 0) return `${intToWords(Number(hi))} hundred`;
+      if (loNum < 10) return `${intToWords(Number(hi))} oh ${intToWords(loNum)}`;
+      return `${intToWords(Number(hi))} ${intToWords(loNum)}`;
+    })
     .replace(/\b(\d+)\b/g, (_, n) => intToWords(Number(n)));
 }
 
@@ -726,19 +728,11 @@ export function phonemizeEnglish(
   const parts: string[] = [];
 
   for (const tok of tokens) {
-    if (/^[,.;:!?—…()"]$/.test(tok)) {
-      if (parts.length > 0) {
-        parts[parts.length - 1] += tok;
-      } else {
-        parts.push(tok);
-      }
-      continue;
-    }
+    if (appendPunctuation(parts, tok)) continue;
 
     const lower = tok.toLowerCase();
     let ipa = externalDict?.get(lower) ?? BUILTIN_EN_LEXICON[lower];
 
-    // Try stripping common plural/past inflections before OOV fallback
     if (!ipa && lower.endsWith("s") && lower.length > 3) {
       const stem = externalDict?.get(lower.slice(0, -1)) ?? BUILTIN_EN_LEXICON[lower.slice(0, -1)];
       if (stem) {

@@ -6,7 +6,6 @@ export interface RecordingChunkStore {
   clearActiveRecording(): Promise<void>;
   writeClausePcm16(clauseId: number, pcm16Bytes: Uint8Array): Promise<void>;
   getOrderedClauseParts(clauseIds: number[]): Promise<{ parts: BlobPart[]; totalBytes: number }>;
-  hasClause(clauseId: number): boolean;
   cachedClauseIds(): number[];
 }
 
@@ -65,7 +64,6 @@ export class OpfsWorkspace implements DictCache, RecordingChunkStore {
       this._isPersistent = true;
       this._unavailableReason = null;
 
-      // Clean up orphaned recording chunks from prior sessions without touching /cache/
       await this.clearActiveRecording();
     } catch (err) {
       this._isPersistent = false;
@@ -81,7 +79,10 @@ export class OpfsWorkspace implements DictCache, RecordingChunkStore {
       const access = await handle.createSyncAccessHandle();
       try {
         access.truncate(0);
-        access.write(data, { at: 0 });
+        const written = access.write(data, { at: 0 });
+        if (written !== data.byteLength) {
+          throw new Error(`Short OPFS write (${written}/${data.byteLength} bytes)`);
+        }
         access.flush();
       } finally {
         access.close();
@@ -91,8 +92,10 @@ export class OpfsWorkspace implements DictCache, RecordingChunkStore {
     const writable = await handle.createWritable();
     try {
       await writable.write(data as unknown as FileSystemWriteChunkType);
-    } finally {
       await writable.close();
+    } catch (err) {
+      await writable.abort().catch(() => {});
+      throw err;
     }
   }
 
@@ -107,14 +110,21 @@ export class OpfsWorkspace implements DictCache, RecordingChunkStore {
     }
   }
 
+  async deleteCacheEntry(key: string): Promise<void> {
+    if (!this.cacheDir) return;
+    await this.cacheDir.removeEntry(sanitizeFilename(key)).catch(() => {});
+  }
+
   async set(key: string, data: Uint8Array): Promise<void> {
     if (!this.cacheDir) return;
+    const safeName = sanitizeFilename(key);
     try {
-      const fh = (await this.cacheDir.getFileHandle(sanitizeFilename(key), {
+      const fh = (await this.cacheDir.getFileHandle(safeName, {
         create: true,
       })) as OpfsFileHandleWithSync;
       await this.writeBytesToHandle(fh, data);
     } catch (err) {
+      await this.cacheDir.removeEntry(safeName).catch(() => {});
       this.handleStorageFailure(err);
     }
   }
@@ -141,12 +151,10 @@ export class OpfsWorkspace implements DictCache, RecordingChunkStore {
         for await (const name of dir.keys()) {
           names.push(name);
         }
-        for (const name of names) {
-          await this.recordingDir.removeEntry(name).catch(() => {});
-        }
+        await Promise.all(names.map((name) => this.recordingDir!.removeEntry(name).catch(() => {})));
       }
     } catch {
-      // Non-fatal cleanup
+      // Ignore cleanup errors on restricted storage handles.
     }
   }
 
@@ -163,10 +171,6 @@ export class OpfsWorkspace implements DictCache, RecordingChunkStore {
     }
   }
 
-  hasClause(clauseId: number): boolean {
-    return this.writtenClauses.has(clauseId);
-  }
-
   cachedClauseIds(): number[] {
     return Array.from(this.writtenClauses.keys()).sort((a, b) => a - b);
   }
@@ -175,15 +179,18 @@ export class OpfsWorkspace implements DictCache, RecordingChunkStore {
     if (!this.recordingDir || !this._isPersistent) {
       throw new Error(this._unavailableReason ?? "OPFS recording storage unavailable");
     }
-    const parts: BlobPart[] = [];
+    const dir = this.recordingDir;
+    const files = await Promise.all(
+      clauseIds.map(async (id) => {
+        const fh = await dir.getFileHandle(`clause_${id}.pcm`);
+        return fh.getFile();
+      })
+    );
     let totalBytes = 0;
-    for (const id of clauseIds) {
-      const fh = await this.recordingDir.getFileHandle(`clause_${id}.pcm`);
-      const file = await fh.getFile();
-      parts.push(file);
+    for (const file of files) {
       totalBytes += file.size;
     }
-    return { parts, totalBytes };
+    return { parts: files, totalBytes };
   }
 
   private handleStorageFailure(err: unknown): void {
@@ -205,10 +212,6 @@ export class MemoryRecordingStore implements RecordingChunkStore {
 
   async writeClausePcm16(clauseId: number, pcm16Bytes: Uint8Array): Promise<void> {
     this.chunks.set(clauseId, pcm16Bytes.slice());
-  }
-
-  hasClause(clauseId: number): boolean {
-    return this.chunks.has(clauseId);
   }
 
   cachedClauseIds(): number[] {

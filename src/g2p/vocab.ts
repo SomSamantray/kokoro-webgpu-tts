@@ -157,3 +157,15 @@ export function allTokensInVocab(phonemes: string): boolean {
   }
   return true;
 }
+
+const CLAUSE_PUNCT_RE = /^[,.;:!?—…()"]$/;
+
+export function appendPunctuation(parts: string[], tok: string): boolean {
+  if (!CLAUSE_PUNCT_RE.test(tok)) return false;
+  if (parts.length > 0) {
+    parts[parts.length - 1] += tok;
+  } else {
+    parts.push(tok);
+  }
+  return true;
+}

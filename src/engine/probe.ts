@@ -20,10 +20,6 @@ export interface ProbeEnvironment {
   deviceMemoryGb?: number;
 }
 
-/**
- * Evaluates current browser and GPU capabilities fresh on every visit
- * (never caching a stale profile across browser or driver updates).
- */
 export async function probeDeviceCapabilities(
   env?: ProbeEnvironment
 ): Promise<{ profile: DeviceCapabilityProfile; device: GPUDevice | null }> {
@@ -38,43 +34,31 @@ export async function probeDeviceCapabilities(
   const maxFrames = isMobile ? 1000 : 1600;
   const lookaheadClauses = isMobile ? 2 : 4;
 
+  const makeCpuFallback = (): { profile: DeviceCapabilityProfile; device: null } => ({
+    device: null,
+    profile: {
+      tier: "wasm-simd",
+      adapterName: "WASM SIMD CPU",
+      hasShaderF16: false,
+      isMobile,
+      maxStorageBufferBindingSize: 0,
+      openingMaxChars,
+      steadyMaxChars,
+      maxFrames,
+      lookaheadClauses,
+      footerLabel: "Local CPU fallback",
+    },
+  });
+
   const gpu = env && "gpu" in env ? env.gpu : nav?.gpu;
   if (!gpu || typeof gpu.requestAdapter !== "function") {
-    return {
-      device: null,
-      profile: {
-        tier: "wasm-simd",
-        adapterName: "WASM SIMD CPU",
-        hasShaderF16: false,
-        isMobile,
-        maxStorageBufferBindingSize: 0,
-        openingMaxChars,
-        steadyMaxChars,
-        maxFrames,
-        lookaheadClauses,
-        footerLabel: "Local CPU fallback",
-      },
-    };
+    return makeCpuFallback();
   }
 
   try {
     const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
     if (!adapter) {
-      return {
-        device: null,
-        profile: {
-          tier: "wasm-simd",
-          adapterName: "WASM SIMD CPU",
-          hasShaderF16: false,
-          isMobile,
-          maxStorageBufferBindingSize: 0,
-          openingMaxChars,
-          steadyMaxChars,
-          maxFrames,
-          lookaheadClauses,
-          footerLabel: "Local CPU fallback",
-        },
-      };
+      return makeCpuFallback();
     }
 
     const hasShaderF16 = adapter.features.has("shader-f16");
@@ -99,20 +83,6 @@ export async function probeDeviceCapabilities(
       },
     };
   } catch {
-    return {
-      device: null,
-      profile: {
-        tier: "wasm-simd",
-        adapterName: "WASM SIMD CPU",
-        hasShaderF16: false,
-        isMobile,
-        maxStorageBufferBindingSize: 0,
-        openingMaxChars,
-        steadyMaxChars,
-        maxFrames,
-        lookaheadClauses,
-        footerLabel: "Local CPU fallback",
-      },
-    };
+    return makeCpuFallback();
   }
 }

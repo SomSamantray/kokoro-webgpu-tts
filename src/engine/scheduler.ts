@@ -10,27 +10,18 @@ export interface SchedulerState {
   requiresPrebuffer: boolean;
 }
 
-/**
- * Pure priority scheduler governing:
- * - Streaming lookahead synthesis from the current listening cursor
- * - Immediate paragraph-jump reprioritization (cancels skipped lookahead)
- * - Clause-ID-indexed OPFS invalidation on text, voice, speed, or language change
- * - On-demand backfill ordering for complete WAV export after paragraph jumps
- * - Sub-realtime CPU RTF tracking for smooth pre-buffering without underruns
- */
 export class ClausePriorityScheduler {
   private clauses: DocumentClause[] = [];
   private cursorIndex = 0;
   private queuedAhead: number[] = [];
+  private queueHead = 0;
   private cachedIds = new Set<number>();
   private generationId = 0;
   private emaRtf: number | null = null;
-  private readonly lookahead: number;
   private readonly tier: ExecutionTier;
 
-  constructor(tier: ExecutionTier, lookahead = 4) {
+  constructor(tier: ExecutionTier, _lookahead = 4) {
     this.tier = tier;
-    this.lookahead = Math.max(1, lookahead);
   }
 
   setDocument(clauses: DocumentClause[]): number {
@@ -51,18 +42,9 @@ export class ClausePriorityScheduler {
     return this.generationId;
   }
 
-  /**
-   * Jumps immediately to the first clause of `paragraphIndex`, canceling any
-   * pending lookahead for skipped paragraphs while keeping already-cached
-   * clause IDs intact for future reuse or WAV export.
-   */
   jumpToParagraph(paragraphIndex: number): { clauseIndex: number; generationId: number } {
     const idx = this.clauses.findIndex((c) => c.paragraphIndex === paragraphIndex);
-    const targetIdx = idx >= 0 ? idx : 0;
-    this.cursorIndex = targetIdx;
-    this.generationId++;
-    this.rebuildQueueFrom(targetIdx);
-    return { clauseIndex: targetIdx, generationId: this.generationId };
+    return this.jumpToClauseIndex(idx >= 0 ? idx : 0);
   }
 
   jumpToClauseIndex(clauseIndex: number): { clauseIndex: number; generationId: number } {
@@ -75,14 +57,15 @@ export class ClausePriorityScheduler {
 
   private rebuildQueueFrom(startIdx: number): void {
     this.queuedAhead = [];
+    this.queueHead = 0;
     for (let i = startIdx; i < this.clauses.length; i++) {
       this.queuedAhead.push(i);
     }
   }
 
   nextClauseToSynthesize(): DocumentClause | null {
-    while (this.queuedAhead.length > 0) {
-      const idx = this.queuedAhead.shift()!;
+    while (this.queueHead < this.queuedAhead.length) {
+      const idx = this.queuedAhead[this.queueHead++];
       const clause = this.clauses[idx];
       if (!clause) continue;
       return clause;
@@ -90,20 +73,14 @@ export class ClausePriorityScheduler {
     return null;
   }
 
-  peekLookaheadBudget(activePlaybackIndex: number): boolean {
-    const pendingFront = this.queuedAhead[0];
-    if (pendingFront === undefined) return false;
-    return pendingFront <= activePlaybackIndex + this.lookahead;
-  }
-
   markCached(clauseId: number): void {
     this.cachedIds.add(clauseId);
   }
 
-  /**
-   * Returns all clause IDs missing from the active recording in strict document
-   * order so Download Audio backfills skipped and remaining paragraphs cleanly.
-   */
+  getCachedClauseIds(): number[] {
+    return Array.from(this.cachedIds);
+  }
+
   missingClausesForFullExport(): DocumentClause[] {
     return this.clauses.filter((c) => !this.cachedIds.has(c.clauseId));
   }

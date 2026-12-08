@@ -1,11 +1,7 @@
 import { useEffect, useState } from "react";
 import { Loader2, Pause, Play, SlidersHorizontal, Sparkles, X } from "lucide-react";
-import { StickyActionCard, type ActionCardProps } from "./StickyActionCard";
+import { computePlayedPercent, StickyActionCard, type ActionCardProps } from "./StickyActionCard";
 
-/**
- * Narrow-viewport fixed bottom bar + slide-up Controls sheet.
- * Automatically hides while the mobile virtual keyboard is open.
- */
 export function MobileDock(props: ActionCardProps) {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
@@ -23,19 +19,65 @@ export function MobileDock(props: ActionCardProps) {
 
   if (keyboardOpen && !sheetOpen) return null;
 
-  const playedRatio =
-    props.totalClauses > 0
-      ? Math.min(100, Math.round(((props.activeClauseIndex + 1) / props.totalClauses) * 100))
-      : 0;
+  const playedRatio = computePlayedPercent(props.activeClauseIndex, props.totalClauses);
+
+  const renderPrimaryAction = () => {
+    if (props.isLoadingEngine) {
+      return (
+        <div className="flex flex-1 items-center gap-2 rounded-xl bg-[#FAFAFA] px-3.5 py-2.5 text-xs font-medium text-[#222222]">
+          <Loader2 className="h-4 w-4 animate-spin text-[#FF385C]" aria-hidden="true" />
+          <span className="truncate">{props.loadProgress?.phase ?? "Loading…"}</span>
+          <span className="ml-auto tabular-nums">{props.loadProgress?.percent ?? 0}%</span>
+        </div>
+      );
+    }
+
+    if (!props.engineLoaded) {
+      return (
+        <button
+          type="button"
+          data-testid="mobile-load-btn"
+          onClick={props.onLoadEngine}
+          className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3 text-sm font-semibold text-white"
+        >
+          <Sparkles className="h-4 w-4" aria-hidden="true" />
+          Load (~110 MB)
+        </button>
+      );
+    }
+
+    const playbackLabel = props.isPaused ? "Resume" : "Speak";
+    return (
+      <button
+        type="button"
+        data-testid="mobile-speak-btn"
+        disabled={!props.canSpeak}
+        onClick={props.onPrimaryPlaybackClick}
+        className={`flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-white disabled:opacity-40 ${
+          props.isPlaying ? "bg-[#222222]" : "bg-[#FF385C]"
+        }`}
+      >
+        {props.isPlaying ? (
+          <>
+            <Pause className="h-4 w-4" aria-hidden="true" />
+            Pause
+          </>
+        ) : (
+          <>
+            <Play className="h-4 w-4" aria-hidden="true" />
+            {playbackLabel}
+          </>
+        )}
+      </button>
+    );
+  };
 
   return (
     <div className="lg:hidden">
-      {/* Compact Fixed Bottom Bar */}
       <div
         data-testid="mobile-bottom-bar"
         className="fixed inset-x-0 bottom-0 z-40 border-t border-[#EBEBEB] bg-white/95 px-4 pt-2.5 pb-4 backdrop-blur-md shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
       >
-        {/* Slim progress strip */}
         <div className="mb-2.5 h-1 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
           <div
             className="h-full rounded-full bg-[#222222] transition-all"
@@ -44,45 +86,7 @@ export function MobileDock(props: ActionCardProps) {
         </div>
 
         <div className="flex items-center gap-2.5">
-          {props.isLoadingEngine ? (
-            <div className="flex flex-1 items-center gap-2 rounded-xl bg-[#FAFAFA] px-3.5 py-2.5 text-xs font-medium text-[#222222]">
-              <Loader2 className="h-4 w-4 animate-spin text-[#FF385C]" aria-hidden="true" />
-              <span className="truncate">{props.loadProgress?.phase ?? "Loading…"}</span>
-              <span className="ml-auto tabular-nums">{props.loadProgress?.percent ?? 0}%</span>
-            </div>
-          ) : !props.engineLoaded ? (
-            <button
-              type="button"
-              data-testid="mobile-load-btn"
-              onClick={props.onLoadEngine}
-              className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3 text-sm font-semibold text-white"
-            >
-              <Sparkles className="h-4 w-4" aria-hidden="true" />
-              Load (~110 MB)
-            </button>
-          ) : (
-            <button
-              type="button"
-              data-testid="mobile-speak-btn"
-              disabled={!props.canSpeak}
-              onClick={props.onPrimaryPlaybackClick}
-              className={`flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-white disabled:opacity-40 ${
-                props.isPlaying ? "bg-[#222222]" : "bg-[#FF385C]"
-              }`}
-            >
-              {props.isPlaying ? (
-                <>
-                  <Pause className="h-4 w-4" aria-hidden="true" />
-                  Pause
-                </>
-              ) : (
-                <>
-                  <Play className="h-4 w-4" aria-hidden="true" />
-                  {props.isPaused ? "Resume" : "Speak"}
-                </>
-              )}
-            </button>
-          )}
+          {renderPrimaryAction()}
 
           <button
             type="button"
@@ -97,7 +101,6 @@ export function MobileDock(props: ActionCardProps) {
         </div>
       </div>
 
-      {/* Bottom Sheet Modal */}
       {sheetOpen && (
         <div
           role="dialog"

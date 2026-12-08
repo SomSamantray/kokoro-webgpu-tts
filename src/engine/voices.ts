@@ -9,20 +9,17 @@ export interface VoiceOption {
   accentLabel: string;
 }
 
-export const VOICE_CATALOG: readonly VoiceOption[] = [
-  // English (US & UK)
+const VOICE_CATALOG: readonly VoiceOption[] = [
   { id: "af_heart", name: "Heart", vibe: "Warm · Natural", language: "en-us", primaryLanguage: "en", accentLabel: "US English" },
   { id: "af_bella", name: "Bella", vibe: "Clear · Storyteller", language: "en-us", primaryLanguage: "en", accentLabel: "US English" },
   { id: "af_nova", name: "Nova", vibe: "Crisp · Bright", language: "en-us", primaryLanguage: "en", accentLabel: "US English" },
   { id: "am_adam", name: "Adam", vibe: "Deep · Calm", language: "en-us", primaryLanguage: "en", accentLabel: "US English" },
   { id: "bf_emma", name: "Emma", vibe: "Refined · Clear", language: "en-gb", primaryLanguage: "en", accentLabel: "UK English" },
   { id: "bm_george", name: "George", vibe: "Steady · Editorial", language: "en-gb", primaryLanguage: "en", accentLabel: "UK English" },
-  // Hindi
   { id: "hf_alpha", name: "Ananya", vibe: "Warm · Expressive", language: "hi", primaryLanguage: "hi", accentLabel: "Hindi" },
   { id: "hf_beta", name: "Kavya", vibe: "Clear · Natural", language: "hi", primaryLanguage: "hi", accentLabel: "Hindi" },
   { id: "hm_omega", name: "Aarav", vibe: "Calm · Narrative", language: "hi", primaryLanguage: "hi", accentLabel: "Hindi" },
   { id: "hm_psi", name: "Rohan", vibe: "Crisp · Modern", language: "hi", primaryLanguage: "hi", accentLabel: "Hindi" },
-  // Mandarin Chinese
   { id: "zf_xiaobei", name: "Xiaobei", vibe: "Warm · Conversational", language: "zh", primaryLanguage: "zh", accentLabel: "Mandarin" },
   { id: "zf_xiaoxiao", name: "Xiaoxiao", vibe: "Clear · Studio", language: "zh", primaryLanguage: "zh", accentLabel: "Mandarin" },
   { id: "zm_yunxi", name: "Yunxi", vibe: "Steady · Calm", language: "zh", primaryLanguage: "zh", accentLabel: "Mandarin" },

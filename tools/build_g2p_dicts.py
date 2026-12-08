@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Builds strictly permissive (BSD-2-Clause / Unicode-3.0 / MIT) G2P TSV packs.
-
-Sources (zero GPL, zero CC BY-SA):
-- English: CMU Pronouncing Dictionary (BSD-2-Clause), mapped to Kokoro Misaki IPA.
-- Mandarin: Unicode Unihan kMandarin (Unicode-3.0) + MIT pypinyin data format.
-"""
+"""Compiles English CMU Pronouncing Dictionary (BSD-2-Clause) into Kokoro Misaki IPA TSV packs."""
 
 from __future__ import annotations
 

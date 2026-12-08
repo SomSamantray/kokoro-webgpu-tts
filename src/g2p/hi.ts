@@ -1,4 +1,4 @@
-import { filterToKokoroVocab } from "./vocab";
+import { appendPunctuation, filterToKokoroVocab } from "./vocab";
 
 /**
  * Strictly permissive (MIT) rule-based Hindi Devanagari-to-IPA G2P engine
@@ -268,14 +268,7 @@ export function phonemizeHindi(text: string): string {
   const parts: string[] = [];
 
   for (const tok of tokens) {
-    if (/^[,.;:!?—…()"]$/.test(tok)) {
-      if (parts.length > 0) {
-        parts[parts.length - 1] += tok;
-      } else {
-        parts.push(tok);
-      }
-      continue;
-    }
+    if (appendPunctuation(parts, tok)) continue;
     if (/^[0-9]+$/.test(tok)) {
       const digits = tok
         .split("")

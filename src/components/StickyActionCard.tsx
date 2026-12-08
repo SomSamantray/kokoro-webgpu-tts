@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertCircle,
   ChevronDown,
@@ -11,7 +11,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import type { DeviceCapabilityProfile } from "../engine/probe";
+import type { DeviceCapabilityProfile, ExecutionTier } from "../engine/probe";
 import { LANGUAGE_TABS, voicesForLanguage } from "../engine/voices";
 import type { PrimaryLanguage } from "../g2p/vocab";
 
@@ -19,7 +19,32 @@ export interface EngineTelemetry {
   ttfaMs: number | null;
   rtf: number | null;
   gpuMemoryMb: number;
-  backendUsed: string;
+  backendUsed: ExecutionTier | null;
+}
+
+export function computePlayedPercent(activeClauseIndex: number, totalClauses: number): number {
+  if (totalClauses <= 0) return 0;
+  return Math.min(100, Math.round(((activeClauseIndex + 1) / totalClauses) * 100));
+}
+
+function mergeContiguousRanges(indices: number[]): { start: number; end: number }[] {
+  if (indices.length === 0) return [];
+  const sorted = [...indices].sort((a, b) => a - b);
+  const ranges: { start: number; end: number }[] = [];
+  let start = sorted[0];
+  let end = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    const idx = sorted[i];
+    if (idx <= end + 1) {
+      if (idx > end) end = idx;
+    } else {
+      ranges.push({ start, end });
+      start = idx;
+      end = idx;
+    }
+  }
+  ranges.push({ start, end });
+  return ranges;
 }
 
 export interface ActionCardProps {
@@ -59,10 +84,94 @@ const SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5] as const;
 export function StickyActionCard(props: ActionCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const voices = voicesForLanguage(props.language);
-  const playedRatio =
-    props.totalClauses > 0
-      ? Math.min(100, Math.round(((props.activeClauseIndex + 1) / props.totalClauses) * 100))
-      : 0;
+  const playedRatio = computePlayedPercent(props.activeClauseIndex, props.totalClauses);
+  const cachedRanges = useMemo(
+    () => mergeContiguousRanges(props.cachedClauseIndices),
+    [props.cachedClauseIndices]
+  );
+
+  const renderPrimaryAction = () => {
+    if (props.isLoadingEngine && props.loadProgress) {
+      return (
+        <div
+          data-testid="load-progress"
+          className="rounded-xl border border-[#EBEBEB] bg-[#FAFAFA] p-4"
+        >
+          <div className="mb-2 flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[#222222]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C]" aria-hidden="true" />
+              {props.loadProgress.phase}
+            </span>
+            <span className="font-semibold text-[#222222] tabular-nums">
+              {props.loadProgress.percent}%
+            </span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
+            <div
+              className="h-full rounded-full bg-[#FF385C] transition-all duration-200"
+              style={{ width: `${props.loadProgress.percent}%` }}
+            />
+          </div>
+          <div className="mt-3 flex justify-end">
+            <button
+              type="button"
+              onClick={props.onCancelLoad}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-[#717171] hover:text-[#222222]"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              Cancel
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (!props.engineLoaded) {
+      return (
+        <div className="space-y-2">
+          <button
+            type="button"
+            data-testid="load-engine-btn"
+            onClick={props.onLoadEngine}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#E31C5F] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#222222] focus-visible:ring-offset-2"
+          >
+            <Sparkles className="h-4 w-4" aria-hidden="true" />
+            Load local voice engine (~110 MB)
+          </button>
+          <p className="text-center text-[11px] text-[#717171]">
+            One-time download &middot; Cached in your browser for instant replay
+          </p>
+        </div>
+      );
+    }
+
+    const playbackLabel = props.isPaused ? "Resume" : "Speak";
+    return (
+      <button
+        type="button"
+        data-testid="speak-btn"
+        disabled={!props.canSpeak}
+        onClick={props.onPrimaryPlaybackClick}
+        className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3.5 text-sm font-semibold text-white shadow-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#222222] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 ${
+          props.isPlaying
+            ? "bg-[#222222] hover:bg-[#000000]"
+            : "bg-[#FF385C] hover:bg-[#E31C5F]"
+        }`}
+      >
+        {props.isPlaying ? (
+          <>
+            <Pause className="h-4 w-4" aria-hidden="true" />
+            Pause
+          </>
+        ) : (
+          <>
+            <Play className="h-4 w-4" aria-hidden="true" />
+            {playbackLabel}
+          </>
+        )}
+      </button>
+    );
+  };
 
   return (
     <aside
@@ -76,9 +185,7 @@ export function StickyActionCard(props: ActionCardProps) {
         <span className="text-xs font-medium text-[#717171]">24 kHz Studio</span>
       </div>
 
-      {/* Grouped Airbnb-style Control Box */}
       <div className="overflow-hidden rounded-xl border border-[#DDDDDD] divide-y divide-[#EBEBEB]">
-        {/* Language Selector */}
         <div className="p-3.5">
           <div className="mb-2 text-[10px] font-bold tracking-wider text-[#717171] uppercase">
             Language
@@ -106,7 +213,6 @@ export function StickyActionCard(props: ActionCardProps) {
           </div>
         </div>
 
-        {/* Voice Picker */}
         <div className="p-3.5">
           <label
             htmlFor="kokoro-voice-select"
@@ -129,7 +235,6 @@ export function StickyActionCard(props: ActionCardProps) {
           </select>
         </div>
 
-        {/* Pace Selector */}
         <div className="p-3.5">
           <div className="mb-2 flex items-center justify-between">
             <span className="text-[10px] font-bold tracking-wider text-[#717171] uppercase">
@@ -158,81 +263,9 @@ export function StickyActionCard(props: ActionCardProps) {
         </div>
       </div>
 
-      {/* Primary Action Area: Consent-Gated Load -> Speak / Pause */}
       <div className="mt-5 space-y-3">
-        {props.isLoadingEngine && props.loadProgress ? (
-          <div
-            data-testid="load-progress"
-            className="rounded-xl border border-[#EBEBEB] bg-[#FAFAFA] p-4"
-          >
-            <div className="mb-2 flex items-center justify-between text-xs">
-              <span className="inline-flex items-center gap-1.5 font-medium text-[#222222]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C]" aria-hidden="true" />
-                {props.loadProgress.phase}
-              </span>
-              <span className="font-semibold text-[#222222] tabular-nums">
-                {props.loadProgress.percent}%
-              </span>
-            </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
-              <div
-                className="h-full rounded-full bg-[#FF385C] transition-all duration-200"
-                style={{ width: `${props.loadProgress.percent}%` }}
-              />
-            </div>
-            <div className="mt-3 flex justify-end">
-              <button
-                type="button"
-                onClick={props.onCancelLoad}
-                className="inline-flex items-center gap-1 text-xs font-semibold text-[#717171] hover:text-[#222222]"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                Cancel
-              </button>
-            </div>
-          </div>
-        ) : !props.engineLoaded ? (
-          <div className="space-y-2">
-            <button
-              type="button"
-              data-testid="load-engine-btn"
-              onClick={props.onLoadEngine}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#E31C5F] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#222222] focus-visible:ring-offset-2"
-            >
-              <Sparkles className="h-4 w-4" aria-hidden="true" />
-              Load local voice engine (~110 MB)
-            </button>
-            <p className="text-center text-[11px] text-[#717171]">
-              One-time download &middot; Cached in your browser for instant replay
-            </p>
-          </div>
-        ) : (
-          <button
-            type="button"
-            data-testid="speak-btn"
-            disabled={!props.canSpeak}
-            onClick={props.onPrimaryPlaybackClick}
-            className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3.5 text-sm font-semibold text-white shadow-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#222222] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 ${
-              props.isPlaying
-                ? "bg-[#222222] hover:bg-[#000000]"
-                : "bg-[#FF385C] hover:bg-[#E31C5F]"
-            }`}
-          >
-            {props.isPlaying ? (
-              <>
-                <Pause className="h-4 w-4" aria-hidden="true" />
-                Pause
-              </>
-            ) : (
-              <>
-                <Play className="h-4 w-4" aria-hidden="true" />
-                {props.isPaused ? "Resume" : "Speak"}
-              </>
-            )}
-          </button>
-        )}
+        {renderPrimaryAction()}
 
-        {/* Inline Error with Retry */}
         {props.loadError && (
           <div
             role="alert"
@@ -253,7 +286,6 @@ export function StickyActionCard(props: ActionCardProps) {
           </div>
         )}
 
-        {/* CPU Pre-Buffer Notice */}
         {props.bufferingCpu && props.isPlaying && (
           <div
             role="status"
@@ -263,7 +295,6 @@ export function StickyActionCard(props: ActionCardProps) {
           </div>
         )}
 
-        {/* Dual-Layer Seekable Progress Bar (Non-Contiguous Cached Ranges + Played Cursor) */}
         <div className="pt-1">
           <div
             data-testid="dual-progress-track"
@@ -289,19 +320,17 @@ export function StickyActionCard(props: ActionCardProps) {
             }}
             className="relative h-2.5 w-full cursor-pointer overflow-hidden rounded-full bg-[#EBEBEB]"
           >
-            {/* Non-contiguous cached clause segments */}
             {props.totalClauses > 0 &&
-              props.cachedClauseIndices.map((idx) => (
+              cachedRanges.map((range) => (
                 <div
-                  key={idx}
+                  key={`${range.start}-${range.end}`}
                   className="absolute top-0 bottom-0 bg-[#CCCCCC]"
                   style={{
-                    left: `${(idx / props.totalClauses) * 100}%`,
-                    width: `${Math.max(1.5, (1 / props.totalClauses) * 100)}%`,
+                    left: `${(range.start / props.totalClauses) * 100}%`,
+                    width: `${Math.max(1.5, ((range.end - range.start + 1) / props.totalClauses) * 100)}%`,
                   }}
                 />
               ))}
-            {/* Active played bar */}
             <div
               className="absolute top-0 bottom-0 left-0 rounded-full bg-[#222222] transition-all duration-150"
               style={{ width: `${playedRatio}%` }}
@@ -321,7 +350,6 @@ export function StickyActionCard(props: ActionCardProps) {
           </div>
         </div>
 
-        {/* Download Audio Button */}
         <div>
           <button
             type="button"
@@ -362,7 +390,6 @@ export function StickyActionCard(props: ActionCardProps) {
         </div>
       </div>
 
-      {/* Quiet Understated Local Execution Footer + Collapsed Engine Details */}
       <div className="mt-5 border-t border-[#F0F0F0] pt-4">
         <div className="flex items-center justify-between text-xs text-[#717171]">
           <span data-testid="execution-footer" className="inline-flex items-center gap-1.5">
@@ -392,7 +419,7 @@ export function StickyActionCard(props: ActionCardProps) {
           >
             <div className="flex justify-between">
               <dt className="text-[#717171]">Backend</dt>
-              <dd className="font-mono font-semibold">{props.telemetry.backendUsed || props.profile?.tier || "probing"}</dd>
+              <dd className="font-mono font-semibold">{props.telemetry.backendUsed ?? props.profile?.tier ?? "probing"}</dd>
             </div>
             <div className="flex justify-between">
               <dt className="text-[#717171]">Device</dt>

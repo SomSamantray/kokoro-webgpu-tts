@@ -1,9 +1,30 @@
-// AssemblyScript vectorized WASM SIMD (v128 f32x4) core for Kokoro-82M:
-// handles sequential BiLSTM layers, dynamic duration alignment, FP32 SineGen
-// harmonic excitation, fused AdaIN + Snake1D, Conv1d/ConvTranspose1d, and
-// direct FP32 20-point iSTFT for both hybrid WebGPU front-end and CPU fallback.
-
 const TWO_PI: f32 = 6.283185307179586;
+const ISTFT_N_FFT: i32 = 20;
+const ISTFT_BINS: i32 = (ISTFT_N_FFT >> 1) + 1;
+
+const SINE_PHASES = new StaticArray<f32>(16);
+const HANN_20 = new StaticArray<f32>(ISTFT_N_FFT);
+const DFT_COS_20 = new StaticArray<f32>(ISTFT_N_FFT * ISTFT_BINS);
+const DFT_SIN_20 = new StaticArray<f32>(ISTFT_N_FFT * ISTFT_BINS);
+const FRAME_REAL = new StaticArray<f32>(ISTFT_BINS);
+const FRAME_IMAG = new StaticArray<f32>(ISTFT_BINS);
+
+let istftTablesInitialized = false;
+
+function ensureIstftTables(): void {
+  if (istftTablesInitialized) return;
+  for (let n = 0; n < ISTFT_N_FFT; n++) {
+    HANN_20[n] = 0.5 * (1.0 - Mathf.cos((TWO_PI * <f32>n) / <f32>ISTFT_N_FFT));
+    for (let k = 0; k < ISTFT_BINS; k++) {
+      const angle = (TWO_PI * <f32>(k * n)) / <f32>ISTFT_N_FFT;
+      const weight: f32 = k == 0 || k == ISTFT_BINS - 1 ? 1.0 : 2.0;
+      const idx = n * ISTFT_BINS + k;
+      DFT_COS_20[idx] = weight * Mathf.cos(angle);
+      DFT_SIN_20[idx] = weight * Mathf.sin(angle);
+    }
+  }
+  istftTablesInitialized = true;
+}
 
 @inline
 function sigmoidf(x: f32): f32 {
@@ -56,6 +77,57 @@ export function linearF32Simd(
   }
 }
 
+@inline
+function runLstmDirection(
+  xPtr: usize,
+  wIh: usize,
+  wHh: usize,
+  bias: usize,
+  outPtr: usize,
+  outColOffset: usize,
+  hPtr: usize,
+  cPtr: usize,
+  hNextPtr: usize,
+  gatesPtr: usize,
+  steps: i32,
+  inDim: i32,
+  hidDim: i32,
+  reverse: bool
+): void {
+  const inBytes = (<usize>inDim) << 2;
+  const hidBytes = (<usize>hidDim) << 2;
+  const outStride = (<usize>(hidDim * 2)) << 2;
+  const gateCount = hidDim * 4;
+
+  memory.fill(hPtr, 0, hidBytes);
+  memory.fill(cPtr, 0, hidBytes);
+
+  for (let step = 0; step < steps; step++) {
+    const t = reverse ? steps - 1 - step : step;
+    const xt = xPtr + (<usize>t) * inBytes;
+    for (let g = 0; g < gateCount; g++) {
+      const val =
+        dotF32Simd(xt, wIh + (<usize>g) * inBytes, inDim) +
+        dotF32Simd(hPtr, wHh + (<usize>g) * hidBytes, hidDim) +
+        load<f32>(bias + ((<usize>g) << 2));
+      store<f32>(gatesPtr + ((<usize>g) << 2), val);
+    }
+    const ot = outPtr + (<usize>t) * outStride + outColOffset;
+    for (let j = 0; j < hidDim; j++) {
+      const iGate = sigmoidf(load<f32>(gatesPtr + ((<usize>j) << 2)));
+      const fGate = sigmoidf(load<f32>(gatesPtr + ((<usize>(hidDim + j)) << 2)));
+      const gGate = Mathf.tanh(load<f32>(gatesPtr + ((<usize>(hidDim * 2 + j)) << 2)));
+      const oGate = sigmoidf(load<f32>(gatesPtr + ((<usize>(hidDim * 3 + j)) << 2)));
+      const cVal = fGate * load<f32>(cPtr + ((<usize>j) << 2)) + iGate * gGate;
+      const hVal = oGate * Mathf.tanh(cVal);
+      store<f32>(cPtr + ((<usize>j) << 2), cVal);
+      store<f32>(hNextPtr + ((<usize>j) << 2), hVal);
+      store<f32>(ot + ((<usize>j) << 2), hVal);
+    }
+    memory.copy(hPtr, hNextPtr, hidBytes);
+  }
+}
+
 export function bilstmF32Simd(
   xPtr: usize,
   wIhFwd: usize,
@@ -70,75 +142,14 @@ export function bilstmF32Simd(
   inDim: i32,
   hidDim: i32
 ): void {
-  // Scratch layout: hState[hidDim], cState[hidDim], hNext[hidDim], gates[4*hidDim]
-  const hPtr = scratchPtr;
-  const cPtr = hPtr + ((<usize>hidDim) << 2);
-  const hNextPtr = cPtr + ((<usize>hidDim) << 2);
-  const gatesPtr = hNextPtr + ((<usize>hidDim) << 2);
-
-  const inBytes = (<usize>inDim) << 2;
   const hidBytes = (<usize>hidDim) << 2;
-  const outStride = (<usize>(hidDim * 2)) << 2;
+  const hPtr = scratchPtr;
+  const cPtr = hPtr + hidBytes;
+  const hNextPtr = cPtr + hidBytes;
+  const gatesPtr = hNextPtr + hidBytes;
 
-  // Forward pass
-  for (let i = 0; i < hidDim; i++) {
-    store<f32>(hPtr + ((<usize>i) << 2), 0.0);
-    store<f32>(cPtr + ((<usize>i) << 2), 0.0);
-  }
-  for (let t = 0; t < steps; t++) {
-    const xt = xPtr + (<usize>t) * inBytes;
-    const gateCount = hidDim * 4;
-    for (let g = 0; g < gateCount; g++) {
-      const val =
-        dotF32Simd(xt, wIhFwd + (<usize>g) * inBytes, inDim) +
-        dotF32Simd(hPtr, wHhFwd + (<usize>g) * hidBytes, hidDim) +
-        load<f32>(bFwd + ((<usize>g) << 2));
-      store<f32>(gatesPtr + ((<usize>g) << 2), val);
-    }
-    const ot = outPtr + (<usize>t) * outStride;
-    for (let j = 0; j < hidDim; j++) {
-      const iGate = sigmoidf(load<f32>(gatesPtr + ((<usize>j) << 2)));
-      const fGate = sigmoidf(load<f32>(gatesPtr + ((<usize>(hidDim + j)) << 2)));
-      const gGate = Mathf.tanh(load<f32>(gatesPtr + ((<usize>(hidDim * 2 + j)) << 2)));
-      const oGate = sigmoidf(load<f32>(gatesPtr + ((<usize>(hidDim * 3 + j)) << 2)));
-      const cVal = fGate * load<f32>(cPtr + ((<usize>j) << 2)) + iGate * gGate;
-      const hVal = oGate * Mathf.tanh(cVal);
-      store<f32>(cPtr + ((<usize>j) << 2), cVal);
-      store<f32>(hNextPtr + ((<usize>j) << 2), hVal);
-      store<f32>(ot + ((<usize>j) << 2), hVal);
-    }
-    memory.copy(hPtr, hNextPtr, hidBytes);
-  }
-
-  // Backward pass
-  for (let i = 0; i < hidDim; i++) {
-    store<f32>(hPtr + ((<usize>i) << 2), 0.0);
-    store<f32>(cPtr + ((<usize>i) << 2), 0.0);
-  }
-  for (let t = steps - 1; t >= 0; t--) {
-    const xt = xPtr + (<usize>t) * inBytes;
-    const gateCount = hidDim * 4;
-    for (let g = 0; g < gateCount; g++) {
-      const val =
-        dotF32Simd(xt, wIhBwd + (<usize>g) * inBytes, inDim) +
-        dotF32Simd(hPtr, wHhBwd + (<usize>g) * hidBytes, hidDim) +
-        load<f32>(bBwd + ((<usize>g) << 2));
-      store<f32>(gatesPtr + ((<usize>g) << 2), val);
-    }
-    const ot = outPtr + (<usize>t) * outStride + hidBytes;
-    for (let j = 0; j < hidDim; j++) {
-      const iGate = sigmoidf(load<f32>(gatesPtr + ((<usize>j) << 2)));
-      const fGate = sigmoidf(load<f32>(gatesPtr + ((<usize>(hidDim + j)) << 2)));
-      const gGate = Mathf.tanh(load<f32>(gatesPtr + ((<usize>(hidDim * 2 + j)) << 2)));
-      const oGate = sigmoidf(load<f32>(gatesPtr + ((<usize>(hidDim * 3 + j)) << 2)));
-      const cVal = fGate * load<f32>(cPtr + ((<usize>j) << 2)) + iGate * gGate;
-      const hVal = oGate * Mathf.tanh(cVal);
-      store<f32>(cPtr + ((<usize>j) << 2), cVal);
-      store<f32>(hNextPtr + ((<usize>j) << 2), hVal);
-      store<f32>(ot + ((<usize>j) << 2), hVal);
-    }
-    memory.copy(hPtr, hNextPtr, hidBytes);
-  }
+  runLstmDirection(xPtr, wIhFwd, wHhFwd, bFwd, outPtr, 0, hPtr, cPtr, hNextPtr, gatesPtr, steps, inDim, hidDim, false);
+  runLstmDirection(xPtr, wIhBwd, wHhBwd, bBwd, outPtr, hidBytes, hPtr, cPtr, hNextPtr, gatesPtr, steps, inDim, hidDim, true);
 }
 
 export function adainSnake1dFP32(
@@ -264,11 +275,9 @@ export function sineGenFP32(
   sineAmp: f32,
   voicedThreshold: f32
 ): void {
-  // Maintain phase accumulators in FP32 for up to 16 harmonics
   const maxH = harmonicCount < 16 ? harmonicCount : 16;
-  const phases = new StaticArray<f32>(16);
   for (let h = 0; h < maxH; h++) {
-    phases[h] = 0.0;
+    SINE_PHASES[h] = 0.0;
   }
 
   for (let t = 0; t < nSamples; t++) {
@@ -278,9 +287,9 @@ export function sineGenFP32(
     for (let h = 0; h < maxH; h++) {
       const freq = f0 * <f32>(h + 1);
       const radStep = (freq / sampleRate) % 1.0;
-      let ph = phases[h] + radStep;
+      let ph = SINE_PHASES[h] + radStep;
       if (ph >= 1.0) ph -= Mathf.floor(ph);
-      phases[h] = ph;
+      SINE_PHASES[h] = ph;
       const s = Mathf.sin(ph * TWO_PI) * sineAmp * uv;
       merged += s * load<f32>(mergeWPtr + ((<usize>h) << 2));
     }
@@ -295,31 +304,30 @@ export function istft20FP32(
   winNormPtr: usize,
   frames: i32
 ): i32 {
-  const nFft = 20;
+  ensureIstftTables();
   const hop = 5;
-  const bins = 11; // n_fft / 2 + 1
-  const outLen = (frames - 1) * hop + nFft;
+  const outLen = (frames - 1) * hop + ISTFT_N_FFT;
+  const outBytes = (<usize>outLen) << 2;
 
-  for (let i = 0; i < outLen; i++) {
-    store<f32>(outPtr + ((<usize>i) << 2), 0.0);
-    store<f32>(winNormPtr + ((<usize>i) << 2), 0.0);
-  }
+  memory.fill(outPtr, 0, outBytes);
+  memory.fill(winNormPtr, 0, outBytes);
 
-  const invN: f32 = 1.0 / <f32>nFft;
+  const invN: f32 = 1.0 / <f32>ISTFT_N_FFT;
   for (let f = 0; f < frames; f++) {
     const baseOut = f * hop;
-    for (let n = 0; n < nFft; n++) {
-      const win: f32 = 0.5 * (1.0 - Mathf.cos((TWO_PI * <f32>n) / <f32>nFft));
+    for (let k = 0; k < ISTFT_BINS; k++) {
+      const idx = (<usize>(k * frames + f)) << 2;
+      const mag = load<f32>(specPtr + idx);
+      const ph = load<f32>(phasePtr + idx);
+      FRAME_REAL[k] = mag * Mathf.cos(ph);
+      FRAME_IMAG[k] = mag * Mathf.sin(ph);
+    }
+    for (let n = 0; n < ISTFT_N_FFT; n++) {
+      const win = HANN_20[n];
+      const rowBase = n * ISTFT_BINS;
       let sample: f32 = 0.0;
-      for (let k = 0; k < bins; k++) {
-        const idx = (<usize>(k * frames + f)) << 2;
-        const mag = load<f32>(specPtr + idx);
-        const ph = load<f32>(phasePtr + idx);
-        const angle = (TWO_PI * <f32>(k * n)) / <f32>nFft;
-        const realPart = mag * Mathf.cos(ph);
-        const imagPart = mag * Mathf.sin(ph);
-        const weight: f32 = k == 0 || k == bins - 1 ? 1.0 : 2.0;
-        sample += weight * (realPart * Mathf.cos(angle) - imagPart * Mathf.sin(angle));
+      for (let k = 0; k < ISTFT_BINS; k++) {
+        sample += FRAME_REAL[k] * DFT_COS_20[rowBase + k] - FRAME_IMAG[k] * DFT_SIN_20[rowBase + k];
       }
       const oIdx = (<usize>(baseOut + n)) << 2;
       store<f32>(outPtr + oIdx, load<f32>(outPtr + oIdx) + sample * invN * win);

@@ -63,15 +63,28 @@ export interface RemoteAssetManifest {
   g2p: Record<string, AssetEntry>;
 }
 
-export const KOKO_MAGIC = 0x4f4b4f4b; // "KOKO" little-endian
+function fourCcLe(tag: string): number {
+  return (
+    (tag.charCodeAt(0) |
+      (tag.charCodeAt(1) << 8) |
+      (tag.charCodeAt(2) << 16) |
+      (tag.charCodeAt(3) << 24)) >>>
+    0
+  );
+}
+
+const KOKO_MAGIC = fourCcLe("KOKO");
 export const KOKO_FORMAT_VERSION = 1;
 export const KOKO_ALIGNMENT = 256;
 
-export function align256(n: number): number {
+const SCRATCH_F32 = new Float32Array(1);
+const SCRATCH_U32 = new Uint32Array(SCRATCH_F32.buffer);
+
+function align256(n: number): number {
   return (n + (KOKO_ALIGNMENT - 1)) & ~(KOKO_ALIGNMENT - 1);
 }
 
-export function elementCount(shape: number[]): number {
+function elementCount(shape: number[]): number {
   let total = 1;
   for (const dim of shape) {
     if (!Number.isInteger(dim) || dim <= 0) {
@@ -82,7 +95,7 @@ export function elementCount(shape: number[]): number {
   return total;
 }
 
-export function bytesPerElement(dtype: KokoDType): number {
+function bytesPerElement(dtype: KokoDType): number {
   switch (dtype) {
     case "qint8":
       return 1;
@@ -93,11 +106,9 @@ export function bytesPerElement(dtype: KokoDType): number {
   }
 }
 
-export function f32ToF16Bits(val: number): number {
-  const f32 = new Float32Array(1);
-  const u32 = new Uint32Array(f32.buffer);
-  f32[0] = val;
-  const x = u32[0];
+function f32ToF16Bits(val: number): number {
+  SCRATCH_F32[0] = val;
+  const x = SCRATCH_U32[0];
   const sign = (x >>> 16) & 0x8000;
   let exp = ((x >>> 23) & 0xff) - 112;
   let mant = (x & 0x7fffff) >>> 13;
@@ -112,7 +123,7 @@ export function f32ToF16Bits(val: number): number {
   return sign | (exp << 10) | mant;
 }
 
-export function f16BitsToF32(bits: number): number {
+function f16BitsToF32(bits: number): number {
   const sign = (bits & 0x8000) !== 0 ? -1 : 1;
   const exp = (bits >>> 10) & 0x1f;
   const mant = bits & 0x3ff;
@@ -303,15 +314,15 @@ export function getTensorF32(bundle: ParsedKokoBundle, name: string): Float32Arr
   }
   const absOffset = bundle.payloadOffset + desc.byteOffset;
   if (desc.dtype === "f32") {
-    return new Float32Array(bundle.buffer.slice(absOffset, absOffset + desc.byteLength));
+    return new Float32Array(bundle.buffer, absOffset, desc.byteLength / 4).slice();
   }
   if (desc.dtype === "f16") {
-    const u16 = new Uint16Array(bundle.buffer.slice(absOffset, absOffset + desc.byteLength));
+    const u16 = new Uint16Array(bundle.buffer, absOffset, desc.byteLength / 2);
     return float16ToFloat32Array(u16);
   }
   const q = new Int8Array(bundle.buffer, absOffset, desc.byteLength);
   const absScale = bundle.payloadOffset + (desc.scaleOffset ?? 0);
-  const scales = new Float32Array(bundle.buffer.slice(absScale, absScale + (desc.scaleLength ?? 0)));
+  const scales = new Float32Array(bundle.buffer, absScale, (desc.scaleLength ?? 0) / 4);
   const outChannels = scales.length;
   const stride = q.length / outChannels;
   const out = new Float32Array(q.length);
@@ -325,24 +336,6 @@ export function getTensorF32(bundle: ParsedKokoBundle, name: string): Float32Arr
   return out;
 }
 
-export function getTensorRawBytes(
-  bundle: ParsedKokoBundle,
-  name: string
-): { data: Uint8Array; scales?: Float32Array; desc: KokoTensorDescriptor } {
-  const desc = bundle.tensorMap.get(name);
-  if (!desc) {
-    throw new Error(`Missing tensor in .koko bundle: ${name}`);
-  }
-  const absOffset = bundle.payloadOffset + desc.byteOffset;
-  const data = new Uint8Array(bundle.buffer, absOffset, desc.byteLength);
-  if (desc.dtype === "qint8" && desc.scaleOffset !== undefined && desc.scaleLength !== undefined) {
-    const absScale = bundle.payloadOffset + desc.scaleOffset;
-    const scales = new Float32Array(bundle.buffer.slice(absScale, absScale + desc.scaleLength));
-    return { data, scales, desc };
-  }
-  return { data, desc };
-}
-
 function deterministicFloatArray(length: number, seed: number, scale = 0.08): Float32Array {
   const out = new Float32Array(length);
   let state = seed >>> 0;
@@ -354,10 +347,6 @@ function deterministicFloatArray(length: number, seed: number, scale = 0.08): Fl
   return out;
 }
 
-/**
- * Generates a miniature, mathematically valid Kokoro-architecture .koko bundle
- * and matching FP16 voice pack for fast deterministic tests and local dev.
- */
 export function createSyntheticKokoBundle(): {
   bundleBuffer: ArrayBuffer;
   voicePackF16: Uint16Array;
@@ -405,7 +394,6 @@ export function createSyntheticKokoBundle(): {
     tensors.push({ name, dtype: "f32", shape, data: deterministicFloatArray(elementCount(shape), seed, scale) });
   };
 
-  // Embedding & ALBERT projection
   pushW8("text_encoder.embedding.weight", [nToken, hiddenDim], 11);
   pushW8("bert.encoder.qkv.weight", [hiddenDim * 3, hiddenDim], 12);
   pushF32("bert.encoder.qkv.bias", [hiddenDim * 3], 13, 0.01);
@@ -416,7 +404,6 @@ export function createSyntheticKokoBundle(): {
   pushW8("bert.encoder.ffn2.weight", [hiddenDim, 64], 18);
   pushF32("bert.encoder.ffn2.bias", [hiddenDim], 19, 0.01);
 
-  // Duration BiLSTM (input: hiddenDim + styleDim -> hiddenDim/2 per direction)
   const lstmIn = hiddenDim + styleDim;
   const lstmHid = hiddenDim / 2;
   pushW8("predictor.lstm.weight_ih_fwd", [lstmHid * 4, lstmIn], 21);
@@ -428,11 +415,9 @@ export function createSyntheticKokoBundle(): {
   pushW8("predictor.duration_proj.weight", [maxDur, hiddenDim], 27, 0.08);
   pushF32("predictor.duration_proj.bias", [maxDur], 28, -0.3);
 
-  // F0 / N head
   pushW8("predictor.f0_proj.weight", [1, hiddenDim], 29, 0.25);
   pushF32("predictor.f0_proj.bias", [1], 30, 0.0);
 
-  // Acoustic decoder Conv1d + AdaIN
   pushW8("decoder.conv.weight", [hiddenDim, hiddenDim, 3], 31);
   pushF32("decoder.conv.bias", [hiddenDim], 32, 0.01);
   pushF32("decoder.adain.fc.weight", [hiddenDim * 2, styleDim], 33, 0.05);
@@ -441,7 +426,6 @@ export function createSyntheticKokoBundle(): {
   alphaOnes.fill(1.0);
   tensors.push({ name: "decoder.snake.alpha", dtype: "f32", shape: [hiddenDim], data: alphaOnes });
 
-  // iSTFTNet Generator (FP16 conv weights, FP32 post/SineGen)
   pushF16("generator.ups0.weight", [hiddenDim, hiddenDim / 2, 8], 41, 0.08);
   pushF32("generator.ups0.bias", [hiddenDim / 2], 42, 0.0);
   pushF16("generator.ups1.weight", [hiddenDim / 2, hiddenDim / 4, 6], 43, 0.08);
@@ -461,7 +445,6 @@ export function createSyntheticKokoBundle(): {
     tensors
   );
 
-  // Compact FP16 voice pack: [510, styleDim * 2]
   const voiceRaw = deterministicFloatArray(510 * styleDim * 2, 99, 0.2);
   const voicePackF16 = float32ToFloat16Array(voiceRaw);
 

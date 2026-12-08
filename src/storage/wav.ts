@@ -7,9 +7,16 @@ export function float32ToInt16Pcm(pcm: Float32Array): Uint8Array {
   return new Uint8Array(out.buffer);
 }
 
-/**
- * Builds a standard 44-byte RIFF/WAVE header for mono 16-bit PCM audio.
- */
+const PCM_FMT_CHUNK_SIZE = 16;
+const WAVE_FORMAT_PCM = 1;
+
+function writeFourCc(dv: DataView, offset: number, tag: string): void {
+  dv.setUint8(offset, tag.charCodeAt(0));
+  dv.setUint8(offset + 1, tag.charCodeAt(1));
+  dv.setUint8(offset + 2, tag.charCodeAt(2));
+  dv.setUint8(offset + 3, tag.charCodeAt(3));
+}
+
 export function buildWavHeader(
   pcmByteLength: number,
   sampleRate = 24000,
@@ -21,31 +28,23 @@ export function buildWavHeader(
   const byteRate = sampleRate * channels * (bitsPerSample / 8);
   const blockAlign = channels * (bitsPerSample / 8);
 
-  // "RIFF"
-  dv.setUint32(0, 0x52494646, false);
+  writeFourCc(dv, 0, "RIFF");
   dv.setUint32(4, 36 + pcmByteLength, true);
-  // "WAVE"
-  dv.setUint32(8, 0x57415645, false);
-  // "fmt "
-  dv.setUint32(12, 0x666d7420, false);
-  dv.setUint32(16, 16, true); // PCM fmt chunk size
-  dv.setUint16(20, 1, true); // AudioFormat = 1 (PCM)
+  writeFourCc(dv, 8, "WAVE");
+  writeFourCc(dv, 12, "fmt ");
+  dv.setUint32(16, PCM_FMT_CHUNK_SIZE, true);
+  dv.setUint16(20, WAVE_FORMAT_PCM, true);
   dv.setUint16(22, channels, true);
   dv.setUint32(24, sampleRate, true);
   dv.setUint32(28, byteRate, true);
   dv.setUint16(32, blockAlign, true);
   dv.setUint16(34, bitsPerSample, true);
-  // "data"
-  dv.setUint32(36, 0x64617461, false);
+  writeFourCc(dv, 36, "data");
   dv.setUint32(40, pcmByteLength, true);
 
   return new Uint8Array(header);
 }
 
-/**
- * Composes a universal WAV Blob from a 44-byte header plus ordered OPFS File
- * handles without copying multi-hundred-megabyte PCM buffers into JS heap.
- */
 export function assembleWavBlob(
   orderedParts: BlobPart[],
   totalPcmBytes: number,

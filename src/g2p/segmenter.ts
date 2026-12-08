@@ -34,16 +34,24 @@ const WORDS_PER_MINUTE: Record<PrimaryLanguage, number> = {
   zh: 195,
 };
 
-/**
- * Counts words using Intl.Segmenter so English, Hindi, and space-free Mandarin
- * Chinese all enforce the 10,000-word limit consistently.
- */
+const WORD_SEGMENTERS = new Map<PrimaryLanguage, Intl.Segmenter>();
+
+function getWordSegmenter(lang: PrimaryLanguage): Intl.Segmenter | null {
+  if (typeof Intl === "undefined" || typeof Intl.Segmenter !== "function") return null;
+  let seg = WORD_SEGMENTERS.get(lang);
+  if (!seg) {
+    seg = new Intl.Segmenter(LOCALE_FOR_LANG[lang], { granularity: "word" });
+    WORD_SEGMENTERS.set(lang, seg);
+  }
+  return seg;
+}
+
 export function countWords(text: string, lang: PrimaryLanguage): number {
   const trimmed = text.trim();
   if (!trimmed) return 0;
 
-  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
-    const segmenter = new Intl.Segmenter(LOCALE_FOR_LANG[lang], { granularity: "word" });
+  const segmenter = getWordSegmenter(lang);
+  if (segmenter) {
     let count = 0;
     for (const seg of segmenter.segment(trimmed)) {
       if (seg.isWordLike) {
@@ -53,7 +61,6 @@ export function countWords(text: string, lang: PrimaryLanguage): number {
     return count;
   }
 
-  // Fallback for environments lacking Intl.Segmenter
   if (lang === "zh") {
     const cjkChars = trimmed.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
     const latinWords = trimmed
@@ -110,101 +117,106 @@ export function splitParagraphs(text: string): DocumentParagraph[] {
   return paragraphs;
 }
 
-/**
- * Splits a document into adaptive short linguistic clauses so the opening clause
- * starts speaking rapidly while every subsequent clause stays safely inside the
- * static GPU arena budget.
- */
 export function splitIntoClauses(
   text: string,
   lang: PrimaryLanguage,
   options: ClauseSplitOptions = {}
 ): DocumentClause[] {
-  // Approximate character caps corresponding to <= 60 opening phonemes and
-  // <= 180 desktop / <= 120 mobile steady-state phonemes.
-  const openingMaxChars = options.openingMaxChars ?? (lang === "zh" ? 24 : 58);
-  const steadyMaxChars = options.steadyMaxChars ?? (lang === "zh" ? 68 : 165);
+  const defaultOpening = lang === "zh" ? 24 : 58;
+  const defaultSteady = lang === "zh" ? 68 : 165;
+  const openingMaxChars =
+    options.openingMaxChars !== undefined
+      ? Math.min(options.openingMaxChars, defaultOpening)
+      : defaultOpening;
+  const steadyMaxChars =
+    options.steadyMaxChars !== undefined
+      ? Math.min(options.steadyMaxChars, defaultSteady)
+      : defaultSteady;
 
   const paragraphs = splitParagraphs(text);
   const clauses: DocumentClause[] = [];
   let nextId = 0;
 
-  // Match sentence/clause boundaries across Latin, Devanagari (।), and CJK (。！？；，)
   const boundaryRe = /[^.!?;,।。！？；，—\n]+(?:[.!?;,।。！？；，—]+|$)/g;
 
   for (const para of paragraphs) {
-    const rawSegments: { text: string; start: number }[] = [];
+    const rawSegments: { text: string; start: number; end: number }[] = [];
     let m: RegExpExecArray | null;
     boundaryRe.lastIndex = 0;
     while ((m = boundaryRe.exec(para.text)) !== null) {
       const seg = m[0].trim();
       if (!seg) continue;
       const lead = m[0].indexOf(seg);
-      rawSegments.push({ text: seg, start: para.startOffset + m.index + lead });
+      const start = para.startOffset + m.index + lead;
+      rawSegments.push({ text: seg, start, end: start + seg.length });
     }
     if (rawSegments.length === 0) {
-      rawSegments.push({ text: para.text, start: para.startOffset });
+      rawSegments.push({ text: para.text, start: para.startOffset, end: para.endOffset });
     }
 
-    let accText = "";
     let accStart = rawSegments[0].start;
+    let accEnd = rawSegments[0].start;
 
-    const flush = (txt: string, start: number) => {
-      const clean = txt.trim();
+    const flushRange = (start: number, end: number) => {
+      if (end <= start) return;
+      const rawSlice = para.text.slice(start - para.startOffset, end - para.startOffset);
+      const clean = rawSlice.trim();
       if (!clean) return;
+      const trimLead = rawSlice.indexOf(clean);
+      const cleanStart = start + trimLead;
       const limit = nextId === 0 ? openingMaxChars : steadyMaxChars;
       if (clean.length <= limit) {
         clauses.push({
           clauseId: nextId++,
           paragraphIndex: para.paragraphIndex,
           text: clean,
-          startOffset: start,
-          endOffset: start + clean.length,
+          startOffset: cleanStart,
+          endOffset: cleanStart + clean.length,
         });
         return;
       }
 
-      // Hard-wrap punctuation-free long passages on word/character boundaries
       let cursor = 0;
       while (cursor < clean.length) {
         const curLimit = nextId === 0 ? openingMaxChars : steadyMaxChars;
-        let end = Math.min(clean.length, cursor + curLimit);
-        if (end < clean.length && lang !== "zh") {
-          const lastSpace = clean.lastIndexOf(" ", end);
+        let pieceEnd = Math.min(clean.length, cursor + curLimit);
+        if (pieceEnd < clean.length && lang !== "zh") {
+          const lastSpace = clean.lastIndexOf(" ", pieceEnd);
           if (lastSpace > cursor + Math.floor(curLimit * 0.4)) {
-            end = lastSpace;
+            pieceEnd = lastSpace;
           }
         }
-        const piece = clean.slice(cursor, end).trim();
+        const piece = clean.slice(cursor, pieceEnd).trim();
         if (piece) {
           const pieceOffset = clean.indexOf(piece, cursor);
           clauses.push({
             clauseId: nextId++,
             paragraphIndex: para.paragraphIndex,
             text: piece,
-            startOffset: start + pieceOffset,
-            endOffset: start + pieceOffset + piece.length,
+            startOffset: cleanStart + pieceOffset,
+            endOffset: cleanStart + pieceOffset + piece.length,
           });
         }
-        cursor = end;
+        cursor = pieceEnd;
         while (cursor < clean.length && clean[cursor] === " ") cursor++;
       }
     };
 
     for (const seg of rawSegments) {
       const limit = nextId === 0 ? openingMaxChars : steadyMaxChars;
-      const candidate = accText ? `${accText} ${seg.text}` : seg.text;
-      if (accText && candidate.length > limit) {
-        flush(accText, accStart);
-        accText = seg.text;
+      const hasAcc = accEnd > accStart;
+      const candidateLen = hasAcc ? seg.end - accStart : seg.text.length;
+      if (hasAcc && candidateLen > limit) {
+        flushRange(accStart, accEnd);
         accStart = seg.start;
+        accEnd = seg.end;
       } else {
-        if (!accText) accStart = seg.start;
-        accText = candidate;
+        if (!hasAcc) accStart = seg.start;
+        accEnd = seg.end;
       }
     }
-    if (accText) {
-      flush(accText, accStart);
+    if (accEnd > accStart) {
+      flushRange(accStart, accEnd);
     }
   }
 

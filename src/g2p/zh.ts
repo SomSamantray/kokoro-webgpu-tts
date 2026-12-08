@@ -1,4 +1,4 @@
-import { filterToKokoroVocab } from "./vocab";
+import { appendPunctuation, filterToKokoroVocab } from "./vocab";
 
 /**
  * Strictly permissive Mandarin Chinese G2P (Unicode Unihan + MIT pypinyin data format)
@@ -282,15 +282,12 @@ function applyToneSandhi(syllables: PinyinSyllable[]): PinyinSyllable[] {
   for (let i = 0; i < out.length - 1; i++) {
     const cur = out[i];
     const next = out[i + 1];
-    // 不 (bu4) before tone 4 becomes bu2
     if (cur.char === "不" && cur.tone === 4 && next.tone === 4) {
       cur.tone = 2;
     }
-    // 一 (yi1) before tone 4 becomes yi2; before tone 1/2/3 becomes yi4
     if (cur.char === "一" && cur.tone === 1) {
       cur.tone = next.tone === 4 ? 2 : next.tone >= 1 && next.tone <= 3 ? 4 : 1;
     }
-    // 3rd tone sandhi: 3 + 3 -> 2 + 3
     if (cur.tone === 3 && next.tone === 3) {
       cur.tone = 2;
     }
@@ -298,7 +295,7 @@ function applyToneSandhi(syllables: PinyinSyllable[]): PinyinSyllable[] {
   return out;
 }
 
-export function pinyinSyllableToKokoroIpa(base: string, tone: number): string {
+function pinyinSyllableToKokoroIpa(base: string, tone: number): string {
   let initial = "";
   let final = base;
 
@@ -310,12 +307,10 @@ export function pinyinSyllableToKokoroIpa(base: string, tone: number): string {
     }
   }
 
-  // Handle j/q/x/y + u -> ü
   if ((initial === "ʨ" || initial === "ʨʰ" || initial === "ɕ" || initial === "j") && final.startsWith("u")) {
     final = `ü${final.slice(1)}`;
   }
 
-  // Apical vowel after z/c/s/zh/ch/sh/r
   let finalIpa = "";
   if (final === "i" && ["ʦ", "ʦʰ", "s", "ʈʂ", "ʈʂʰ", "ʂ", "ɻ"].includes(initial)) {
     finalIpa = "ɨ";
@@ -327,8 +322,10 @@ export function pinyinSyllableToKokoroIpa(base: string, tone: number): string {
     finalIpa = PINYIN_FINALS[final] ?? final;
   }
 
-  // Avoid duplicate j+j or w+w
-  if (initial === "j" && (finalIpa.startsWith("i") || finalIpa.startsWith("j") || finalIpa.startsWith("y"))) {
+  if (
+    initial === "j" &&
+    (finalIpa.startsWith("i") || finalIpa.startsWith("j") || finalIpa.startsWith("y") || finalIpa.startsWith("ɥ"))
+  ) {
     initial = "";
   }
   if (initial === "w" && (finalIpa.startsWith("u") || finalIpa.startsWith("w"))) {
@@ -336,6 +333,41 @@ export function pinyinSyllableToKokoroIpa(base: string, tone: number): string {
   }
 
   return `${initial}${finalIpa}${TONE_ARROWS[tone] ?? ""}`;
+}
+
+function phonemizeCjkRun(
+  runChars: string[],
+  externalDict?: ReadonlyMap<string, string>
+): string {
+  const syllables: PinyinSyllable[] = [];
+  let r = 0;
+  while (r < runChars.length) {
+    let matchedSpan = 0;
+    for (const span of [3, 2]) {
+      if (r + span > runChars.length) continue;
+      const phrase = runChars.slice(r, r + span).join("");
+      const extPhrase = externalDict?.get(phrase);
+      const segs = extPhrase ? extPhrase.split(" ") : BUILTIN_ZH_PHRASES[phrase];
+      if (!segs) continue;
+      for (let k = 0; k < span; k++) {
+        syllables.push(parseSyllable(runChars[r + k], segs[k] ?? "de5"));
+      }
+      matchedSpan = span;
+      break;
+    }
+    if (matchedSpan > 0) {
+      r += matchedSpan;
+      continue;
+    }
+    const single = runChars[r];
+    const py = externalDict?.get(single) ?? BUILTIN_ZH_CHARS[single] ?? "a1";
+    syllables.push(parseSyllable(single, py));
+    r++;
+  }
+
+  return applyToneSandhi(syllables)
+    .map((s) => pinyinSyllableToKokoroIpa(s.base, s.tone))
+    .join(" ");
 }
 
 export function phonemizeMandarin(
@@ -357,62 +389,18 @@ export function phonemizeMandarin(
 
   while (i < chars.length) {
     const ch = chars[i];
-    if (/^[,.;:!?—…()"]$/.test(ch)) {
-      if (outParts.length > 0) {
-        outParts[outParts.length - 1] += ch;
-      } else {
-        outParts.push(ch);
-      }
+    if (appendPunctuation(outParts, ch)) {
       i++;
       continue;
     }
 
     if (/[\u4e00-\u9fff]/.test(ch)) {
-      // Collect contiguous CJK run for phrase lookup and tone sandhi
       const runChars: string[] = [];
       while (i < chars.length && /[\u4e00-\u9fff]/.test(chars[i])) {
         runChars.push(chars[i]);
         i++;
       }
-
-      const syllables: PinyinSyllable[] = [];
-      let r = 0;
-      while (r < runChars.length) {
-        let matched = false;
-        for (const span of [3, 2]) {
-          if (r + span <= runChars.length) {
-            const phrase = runChars.slice(r, r + span).join("");
-            const builtIn = BUILTIN_ZH_PHRASES[phrase];
-            const extPhrase = externalDict?.get(phrase);
-            if (extPhrase) {
-              const segs = extPhrase.split(" ");
-              for (let k = 0; k < span; k++) {
-                syllables.push(parseSyllable(runChars[r + k], segs[k] ?? "de5"));
-              }
-              r += span;
-              matched = true;
-              break;
-            }
-            if (builtIn) {
-              for (let k = 0; k < span; k++) {
-                syllables.push(parseSyllable(runChars[r + k], builtIn[k]));
-              }
-              r += span;
-              matched = true;
-              break;
-            }
-          }
-        }
-        if (!matched) {
-          const single = runChars[r];
-          const py = externalDict?.get(single) ?? BUILTIN_ZH_CHARS[single] ?? "a1";
-          syllables.push(parseSyllable(single, py));
-          r++;
-        }
-      }
-
-      const sandhi = applyToneSandhi(syllables);
-      const ipaRun = sandhi.map((s) => pinyinSyllableToKokoroIpa(s.base, s.tone)).join(" ");
+      const ipaRun = phonemizeCjkRun(runChars, externalDict);
       if (ipaRun) outParts.push(ipaRun);
       continue;
     }

@@ -36,7 +36,6 @@ export function App() {
 
   const [clauses, setClauses] = useState<DocumentClause[]>([]);
   const [activeClauseId, setActiveClauseId] = useState<number | null>(null);
-  const [activeClauseIndex, setActiveClauseIndex] = useState<number>(-1);
   const [cachedClauseIndices, setCachedClauseIndices] = useState<number[]>([]);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -54,11 +53,14 @@ export function App() {
     ttfaMs: null,
     rtf: null,
     gpuMemoryMb: 0,
-    backendUsed: "",
+    backendUsed: null,
   });
 
   const workerRef = useRef<Worker | null>(null);
   const audioRef = useRef<AudioStreamController | null>(null);
+  const hasAudioPortRef = useRef<boolean>(false);
+  const synthesisCompleteRef = useRef<boolean>(false);
+  const isLoadingRef = useRef<boolean>(false);
   const prevLanguageRef = useRef<PrimaryLanguage>("en");
   const prevVoiceRef = useRef<string>("af_heart");
   const pendingSpeakAfterLoadRef = useRef<boolean>(false);
@@ -68,6 +70,10 @@ export function App() {
     () => estimateDurationSeconds(wordCount, language, speed),
     [wordCount, language, speed]
   );
+  const activeClauseIndex = useMemo(
+    () => (activeClauseId === null ? -1 : clauses.findIndex((c) => c.clauseId === activeClauseId)),
+    [clauses, activeClauseId]
+  );
   const canSpeak = wordCount > 0 && wordCount <= MAX_WORD_LIMIT;
 
   const postToWorker = useCallback((msg: WorkerInboundMessage) => {
@@ -75,6 +81,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    let disposed = false;
     const worker = new Worker(new URL("./engine/worker.ts", import.meta.url), {
       type: "module",
     });
@@ -82,7 +89,27 @@ export function App() {
     workerRef.current = worker;
     audioRef.current = audio;
 
+    const handleWorkerFault = (message: string) => {
+      isLoadingRef.current = false;
+      setIsLoadingEngine(false);
+      setLoadProgress(null);
+      setIsPlaying(false);
+      setIsPaused(false);
+      setIsExporting(false);
+      setExportProgress(null);
+      setLoadError(message);
+      setLiveStatusAnnouncement(`Error: ${message}`);
+    };
+
+    worker.onerror = (ev) => {
+      handleWorkerFault(ev.message || "Voice engine worker encountered an error.");
+    };
+    worker.onmessageerror = () => {
+      handleWorkerFault("Failed to decode message from voice engine worker.");
+    };
+
     worker.onmessage = (event: MessageEvent<WorkerOutboundMessage>) => {
+      if (disposed) return;
       const msg = event.data;
       switch (msg.type) {
         case "ready-probe": {
@@ -91,9 +118,8 @@ export function App() {
           setOpfsReason(msg.opfsReason);
           setTelemetry((t) => ({ ...t, backendUsed: msg.profile.tier }));
           setLiveStatusAnnouncement(msg.profile.footerLabel);
-          // On warm repeat visits where weights are already in OPFS, hydrate automatically
-          // without triggering any network download.
-          if (msg.modelCachedInOpfs) {
+          if (msg.modelCachedInOpfs && !isLoadingRef.current) {
+            isLoadingRef.current = true;
             setIsLoadingEngine(true);
             worker.postMessage({
               type: "load-engine",
@@ -104,9 +130,14 @@ export function App() {
           break;
         }
         case "load-progress":
-          setLoadProgress({ phase: msg.phase, percent: msg.percent });
+          setLoadProgress((prev) =>
+            prev && prev.phase === msg.phase && prev.percent === msg.percent
+              ? prev
+              : { phase: msg.phase, percent: msg.percent }
+          );
           break;
         case "engine-loaded":
+          isLoadingRef.current = false;
           setIsLoadingEngine(false);
           setLoadProgress(null);
           setLoadError(null);
@@ -117,6 +148,7 @@ export function App() {
           setLiveStatusAnnouncement("Voice engine ready.");
           if (pendingSpeakAfterLoadRef.current) {
             pendingSpeakAfterLoadRef.current = false;
+            synthesisCompleteRef.current = false;
             setMode("listen");
             setIsPlaying(true);
             setIsPaused(false);
@@ -132,29 +164,41 @@ export function App() {
           }
           break;
         case "load-error":
+          isLoadingRef.current = false;
           setIsLoadingEngine(false);
           setLoadProgress(null);
           setLoadError(msg.message);
           pendingSpeakAfterLoadRef.current = false;
           setLiveStatusAnnouncement(`Error: ${msg.message}`);
           if (msg.duringLanguageSwitch) {
-            // Roll back language selector cleanly on failed lazy language pack download
             setLanguage(prevLanguageRef.current);
             setVoiceId(prevVoiceRef.current);
           }
           break;
+        case "synthesis-error":
+          handleWorkerFault(msg.message);
+          break;
+        case "opfs-degraded":
+          setOpfsPersistent(false);
+          setOpfsReason(msg.reason);
+          break;
         case "clauses-ready":
+          synthesisCompleteRef.current = false;
           setClauses(msg.clauses);
           setCachedClauseIndices([]);
           if (msg.clauses.length > 0) {
             setActiveClauseId(msg.clauses[0].clauseId);
-            setActiveClauseIndex(0);
           }
           break;
         case "clause-synthesized":
-          setCachedClauseIndices(msg.cachedClauseIds);
-          setActiveClauseId((cur) => (cur === null ? msg.clauseId : msg.clauseId));
-          setActiveClauseIndex(msg.clauseIndex);
+          setCachedClauseIndices((prev) =>
+            prev.includes(msg.clauseId) ? prev : [...prev, msg.clauseId]
+          );
+          if (!hasAudioPortRef.current) {
+            setActiveClauseId(msg.clauseId);
+          } else {
+            setActiveClauseId((cur) => (cur === null ? msg.clauseId : cur));
+          }
           setBufferingCpu(msg.bufferingCpu);
           setTelemetry((t) => ({
             ttfaMs: msg.ttfaMs !== undefined ? msg.ttfaMs : t.ttfaMs,
@@ -164,7 +208,12 @@ export function App() {
           }));
           break;
         case "playback-complete":
+          synthesisCompleteRef.current = true;
           setBufferingCpu(false);
+          if (!hasAudioPortRef.current) {
+            setIsPlaying(false);
+            setIsPaused(false);
+          }
           setLiveStatusAnnouncement("Finished synthesizing document.");
           break;
         case "export-progress":
@@ -195,11 +244,26 @@ export function App() {
     };
 
     void (async () => {
-      const port = await audio.init((snap) => {
-        if (snap.activeClauseId >= 0) {
-          setActiveClauseId(snap.activeClauseId);
+      const port = await audio.init(
+        (snap) => {
+          if (disposed) return;
+          if (snap.activeClauseId >= 0) {
+            setActiveClauseId(snap.activeClauseId);
+          }
+          if (snap.drained && synthesisCompleteRef.current) {
+            setIsPlaying(false);
+            setIsPaused(false);
+          }
+        },
+        (errMsg) => {
+          if (!disposed) setLoadError(errMsg);
         }
-      });
+      );
+      if (disposed) {
+        port?.close();
+        return;
+      }
+      hasAudioPortRef.current = port !== null;
       if (port) {
         worker.postMessage({ type: "init", modelBaseUrl: MODEL_BASE_URL, audioPort: port }, [port]);
       } else {
@@ -208,6 +272,10 @@ export function App() {
     })();
 
     return () => {
+      disposed = true;
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.onmessageerror = null;
       worker.terminate();
       void audio.close();
     };
@@ -215,6 +283,7 @@ export function App() {
   }, []);
 
   const handleLoadEngine = useCallback(() => {
+    isLoadingRef.current = true;
     setLoadError(null);
     setIsLoadingEngine(true);
     setLoadProgress({ phase: "Starting local engine", percent: 2 });
@@ -222,6 +291,7 @@ export function App() {
   }, [language, voiceId, postToWorker]);
 
   const handleCancelLoad = useCallback(() => {
+    isLoadingRef.current = false;
     postToWorker({ type: "cancel-load" });
     setIsLoadingEngine(false);
     setLoadProgress(null);
@@ -300,7 +370,6 @@ export function App() {
         setCachedClauseIndices([]);
         setClauses([]);
         setActiveClauseId(null);
-        setActiveClauseIndex(-1);
         postToWorker({ type: "stop-for-edit", invalidateAudio: true });
       }
     },
@@ -322,7 +391,6 @@ export function App() {
         const targetIdx = clauses.findIndex((c) => c.paragraphIndex === paragraphIndex);
         if (targetIdx >= 0) {
           setActiveClauseId(clauses[targetIdx].clauseId);
-          setActiveClauseIndex(targetIdx);
         }
         audioRef.current?.flush();
         postToWorker({ type: "jump-paragraph", paragraphIndex });
@@ -357,6 +425,8 @@ export function App() {
       setIsPaused(false);
       setHasSpokenCurrentText(false);
       setCachedClauseIndices([]);
+      setClauses([]);
+      setActiveClauseId(null);
       setMode("edit");
       setLoadError(null);
       audioRef.current?.flush();
@@ -397,15 +467,16 @@ export function App() {
   );
 
   const handleDownloadAudio = useCallback(() => {
-    if (!engineLoaded || !canSpeak || !opfsPersistent) return;
+    if (!engineLoaded || !canSpeak || !opfsPersistent || isExporting) return;
     setExportError(null);
     setIsExporting(true);
     if (!hasSpokenCurrentText) {
       setHasSpokenCurrentText(true);
-      postToWorker({ type: "speak", text, language, voiceId, speed });
+      postToWorker({ type: "export-wav", text, language, voiceId, speed });
+    } else {
+      postToWorker({ type: "export-wav" });
     }
-    postToWorker({ type: "export-wav" });
-  }, [canSpeak, engineLoaded, hasSpokenCurrentText, language, opfsPersistent, postToWorker, speed, text, voiceId]);
+  }, [canSpeak, engineLoaded, hasSpokenCurrentText, isExporting, language, opfsPersistent, postToWorker, speed, text, voiceId]);
 
   const cardProps = {
     language,
@@ -441,12 +512,10 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[#FAFAFA] pb-28 lg:pb-12">
-      {/* Polite ARIA Live Announcer */}
       <div role="status" aria-live="polite" className="sr-only">
         {liveStatusAnnouncement}
       </div>
 
-      {/* Minimal Warm Header */}
       <header className="border-b border-[#EBEBEB] bg-white">
         <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-4 sm:px-6 lg:px-8">
           <div className="flex items-center gap-2.5">
@@ -467,7 +536,6 @@ export function App() {
         </div>
       </header>
 
-      {/* Option F Split Layout: Reading Canvas (65%) + Sticky Action Card (35%) */}
       <main className="mx-auto max-w-6xl px-4 pt-6 sm:px-6 lg:px-8 lg:pt-8">
         <div className="grid grid-cols-1 items-start gap-7 lg:grid-cols-[minmax(0,1.85fr)_minmax(320px,1fr)]">
           <ReadingCanvas

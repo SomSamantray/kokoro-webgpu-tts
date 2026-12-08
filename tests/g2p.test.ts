@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { BrowserG2PManager, MemoryDictCache } from "../src/g2p";
+import { normalizeEnglishText } from "../src/g2p/en";
 import { countWords, estimateDurationSeconds, MAX_WORD_LIMIT, splitIntoClauses } from "../src/g2p/segmenter";
-import { allTokensInVocab, encodePhonemes, MAX_PHONEME_TOKENS } from "../src/g2p/vocab";
+import { allTokensInVocab, MAX_PHONEME_TOKENS } from "../src/g2p/vocab";
 
 function levenshtein(a: string[], b: string[]): number {
   const m = a.length;
@@ -61,14 +62,16 @@ describe("Permissive browser-side G2P (EN / HI / ZH)", () => {
     expect(enGb).toContain("Q");
     expect(enGb).not.toContain("T");
 
-    // Hindi Devanagari with word-final and medial schwa deletion (<= 10% PER)
-    // कमल (kamal -> kəməl), नमस्ते (namaste -> nəməsteː), भारत (bharat -> bʰɑːɾət)
-    const hiHyp = g2p.phonemize("कमल नमस्ते भारत", "hi");
-    const hiRef = "kəməl nəməsteː bʰɑːɾət";
+    const hiHyp = g2p.phonemize("कमल नमस्ते भारत कमरा चलता", "hi");
+    const hiRef = "kəməl nəməsteː bʰɑːɾət kəmɾɑː ʧəltɑː";
     expect(phonemeErrorRate(hiHyp, hiRef)).toBeLessThanOrEqual(0.10);
-    expect(hiHyp.endsWith("ə")).toBe(false); // word-final schwa deleted
+    expect(hiHyp.endsWith("ə")).toBe(false);
+    expect(g2p.phonemize("कमरा", "hi")).toBe("kəmɾɑː");
 
-    // Mandarin with 3rd-tone sandhi (你好: ni3+hao3 -> ni2+hao3) & 不 sandhi (不是: bu4+shi4 -> bu2+shi4) & contour arrows (<= 8% PER)
+    expect(normalizeEnglishText("$1,250.50 in 2000 at 3.14%")).toContain("one thousand two hundred fifty dollars and fifty cents");
+    expect(normalizeEnglishText("Year 2000")).toContain("two thousand");
+    expect(normalizeEnglishText("Value 3.14")).toContain("three point one four");
+
     const zhHyp = g2p.phonemize("你好不是中国", "zh");
     const zhRef = "ni↗ xaʊ↓ pu↗ ʂɨ↘ ʈʂʊŋ→ kwo↗";
     expect(phonemeErrorRate(zhHyp, zhRef)).toBeLessThanOrEqual(0.08);
@@ -122,13 +125,23 @@ describe("Locale-aware word counting, duration estimation, and adaptive clause s
   });
 
   it("splits long punctuation-free paragraphs into short opening and bounded steady clauses", () => {
+    const g2p = new BrowserG2PManager();
     const longNoPunct = Array.from({ length: 120 }, (_, i) => `word${i}`).join(" ");
     const clauses = splitIntoClauses(longNoPunct, "en", { openingMaxChars: 50, steadyMaxChars: 120 });
     expect(clauses.length).toBeGreaterThan(4);
     expect(clauses[0].text.length).toBeLessThanOrEqual(50);
     for (let i = 1; i < clauses.length; i++) {
       expect(clauses[i].text.length).toBeLessThanOrEqual(120);
-      expect(encodePhonemes(clauses[i].text).length).toBeLessThanOrEqual(MAX_PHONEME_TOKENS + 2);
+      const rawPhonemes = g2p.phonemize(clauses[i].text, "en-us");
+      expect(Array.from(rawPhonemes).length).toBeGreaterThan(0);
+      expect(Array.from(rawPhonemes).length).toBeLessThanOrEqual(MAX_PHONEME_TOKENS);
+    }
+
+    const zhLong = "这个语音模型在浏览器本地运行非常流畅自然".repeat(12);
+    const zhClauses = splitIntoClauses(zhLong, "zh", { openingMaxChars: 58, steadyMaxChars: 165 });
+    expect(zhClauses[0].text.length).toBeLessThanOrEqual(24);
+    for (const c of zhClauses) {
+      expect(Array.from(g2p.phonemize(c.text, "zh")).length).toBeLessThanOrEqual(MAX_PHONEME_TOKENS);
     }
   });
 });

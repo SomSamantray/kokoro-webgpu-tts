@@ -4,6 +4,7 @@ dist/
 public/models/*.koko
 public/models/voices/*.bin
 public/models/g2p/*.bin
+public/models/g2p/*.tsv
 test-results/
 playwright-report/
 .DS_Store

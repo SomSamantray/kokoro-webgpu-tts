@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
-"""Offline deterministic Kokoro-82M exporter to aligned .koko binary + FP16 voices.
-
-Zero retraining: folds weight_norm algebraically and applies surgical mixed precision:
-- Per-channel symmetric INT8 (+ FP32 channel scales) for PL-BERT, TextEncoder,
-  ProsodyPredictor, and 1024-channel acoustic Decoder conv/linear weights.
-- FP16 for iSTFTNet Generator convolutional weights.
-- FP32 for biases, normalization parameters, AdaIN style linear layers, Snake1D alphas,
-  and SineGen harmonic merge weights.
-"""
-
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import struct
@@ -21,18 +12,15 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 
-KOKO_MAGIC = 0x4F4B4F4B  # "KOKO" little-endian
+KOKO_MAGIC = int.from_bytes(b"KOKO", "little")
 KOKO_VERSION = 1
 ALIGNMENT = 256
 
 VOICE_ALLOWLIST = {
-    # English (US + GB)
     "af_heart", "af_bella", "af_nova", "af_sarah", "af_sky",
     "am_adam", "am_michael", "am_fenrir", "am_echo",
     "bf_emma", "bf_isabella", "bm_george", "bm_lewis",
-    # Hindi
     "hf_alpha", "hf_beta", "hm_omega", "hm_psi",
-    # Mandarin Chinese
     "zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi",
     "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang",
 }
@@ -46,40 +34,34 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+WEIGHT_NORM_SUFFIX_PAIRS = (
+    # Modern PyTorch parametrizations format: *.parametrizations.weight.original0 (g) & original1 (v)
+    (".parametrizations.weight.original0", ".parametrizations.weight.original1"),
+    # Legacy PyTorch weight_norm format: *.weight_g & *.weight_v
+    (".weight_g", ".weight_v"),
+)
+
+
 def fold_weight_norm_state_dict(state_dict: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
-    """Algebraically folds PyTorch weight_norm (weight_g / weight_v or parametrizations) into weight."""
     folded: Dict[str, np.ndarray] = {}
     consumed = set()
 
     for key in list(state_dict.keys()):
         if key in consumed:
             continue
-        # Modern PyTorch parametrizations format: *.parametrizations.weight.original0 (g) & original1 (v)
-        if key.endswith(".parametrizations.weight.original0"):
-            prefix = key[: -len(".parametrizations.weight.original0")]
-            v_key = f"{prefix}.parametrizations.weight.original1"
-            if v_key in state_dict:
-                g = state_dict[key].astype(np.float32)
-                v = state_dict[v_key].astype(np.float32)
-                axes = tuple(range(1, v.ndim))
-                norm = np.linalg.norm(v, axis=axes, keepdims=True)
-                folded[f"{prefix}.weight"] = v * (g / np.maximum(norm, 1e-12))
-                consumed.add(key)
-                consumed.add(v_key)
-                continue
-        # Legacy PyTorch weight_norm format: *.weight_g & *.weight_v
-        if key.endswith(".weight_g"):
-            prefix = key[: -len(".weight_g")]
-            v_key = f"{prefix}.weight_v"
-            if v_key in state_dict:
-                g = state_dict[key].astype(np.float32)
-                v = state_dict[v_key].astype(np.float32)
-                axes = tuple(range(1, v.ndim))
-                norm = np.linalg.norm(v, axis=axes, keepdims=True)
-                folded[f"{prefix}.weight"] = v * (g / np.maximum(norm, 1e-12))
-                consumed.add(key)
-                consumed.add(v_key)
-                continue
+        for g_suffix, v_suffix in WEIGHT_NORM_SUFFIX_PAIRS:
+            if key.endswith(g_suffix):
+                prefix = key.removesuffix(g_suffix)
+                v_key = f"{prefix}{v_suffix}"
+                if v_key in state_dict:
+                    g = state_dict[key].astype(np.float32)
+                    v = state_dict[v_key].astype(np.float32)
+                    axes = tuple(range(1, v.ndim))
+                    norm = np.linalg.norm(v, axis=axes, keepdims=True)
+                    folded[f"{prefix}.weight"] = v * (g / np.maximum(norm, 1e-12))
+                    consumed.add(key)
+                    consumed.add(v_key)
+                break
 
     for key, arr in state_dict.items():
         if key not in consumed:
@@ -87,8 +69,19 @@ def fold_weight_norm_state_dict(state_dict: Dict[str, np.ndarray]) -> Dict[str, 
     return folded
 
 
+def load_folded_checkpoint(checkpoint_path: Path) -> Dict[str, np.ndarray]:
+    import torch
+
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    flat_state: Dict[str, np.ndarray] = {}
+    for module_name, sub_sd in ckpt.items():
+        for k, v in sub_sd.items():
+            clean_k = k.removeprefix("module.")
+            flat_state[f"{module_name}.{clean_k}"] = v.detach().cpu().numpy()
+    return fold_weight_norm_state_dict(flat_state)
+
+
 def classify_tensor_dtype(name: str, arr: np.ndarray) -> str:
-    """Assigns surgical mixed precision per tensor name and rank."""
     if arr.ndim <= 1:
         return "f32"
     lower = name.lower()
@@ -165,22 +158,98 @@ def write_koko_bundle(
     payload_offset = align256(16 + len(manifest_bytes))
     total_size = payload_offset + rel_offset
 
-    buf = bytearray(total_size)
-    struct.pack_into("<IIII", buf, 0, KOKO_MAGIC, KOKO_VERSION, len(manifest_bytes), payload_offset)
-    buf[16 : 16 + len(manifest_bytes)] = manifest_bytes
-
-    for offset, data in chunks:
-        abs_off = payload_offset + offset
-        buf[abs_off : abs_off + len(data)] = data
-
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_out = bytes(buf)
-    output_path.write_bytes(raw_out)
-    return len(raw_out), sha256_bytes(raw_out)
+    hasher = hashlib.sha256()
+    header = struct.pack("<IIII", KOKO_MAGIC, KOKO_VERSION, len(manifest_bytes), payload_offset)
+
+    with output_path.open("wb") as fh:
+        def write_segment(seg: bytes) -> None:
+            fh.write(seg)
+            hasher.update(seg)
+
+        write_segment(header)
+        write_segment(manifest_bytes)
+        header_pad = payload_offset - (16 + len(manifest_bytes))
+        if header_pad > 0:
+            write_segment(b"\x00" * header_pad)
+
+        written_payload = 0
+        for offset, data in chunks:
+            if offset > written_payload:
+                write_segment(b"\x00" * (offset - written_payload))
+                written_payload = offset
+            write_segment(data)
+            written_payload += len(data)
+
+        tail_pad = rel_offset - written_payload
+        if tail_pad > 0:
+            write_segment(b"\x00" * tail_pad)
+
+    return total_size, hasher.hexdigest()
+
+
+REQUIRED_ENGINE_TENSORS = (
+    "text_encoder.embedding.weight",
+    "predictor.lstm.weight_ih_fwd",
+    "predictor.lstm.weight_hh_fwd",
+    "predictor.lstm.bias_fwd",
+    "predictor.lstm.weight_ih_bwd",
+    "predictor.lstm.weight_hh_bwd",
+    "predictor.lstm.bias_bwd",
+    "predictor.duration_proj.weight",
+    "predictor.duration_proj.bias",
+    "decoder.conv.weight",
+    "decoder.conv.bias",
+    "decoder.adain.fc.weight",
+    "decoder.adain.fc.bias",
+    "decoder.snake.alpha",
+    "generator.ups0.weight",
+    "generator.ups0.bias",
+    "generator.ups1.weight",
+    "generator.ups1.bias",
+    "generator.conv_post.weight",
+    "generator.conv_post.bias",
+    "generator.m_source.linear.weight",
+    "generator.m_source.linear.bias",
+)
+
+
+def build_synthetic_raw_state() -> Dict[str, np.ndarray]:
+    rng = np.random.default_rng(42)
+    hidden_dim = 32
+    style_dim = 16
+    lstm_in = hidden_dim + style_dim
+    lstm_hid = hidden_dim // 2
+    max_dur = 8
+    return {
+        "text_encoder.embedding.weight": rng.normal(0, 0.08, (178, hidden_dim)).astype(np.float32),
+        "predictor.lstm.weight_ih_fwd": rng.normal(0, 0.08, (lstm_hid * 4, lstm_in)).astype(np.float32),
+        "predictor.lstm.weight_hh_fwd": rng.normal(0, 0.08, (lstm_hid * 4, lstm_hid)).astype(np.float32),
+        "predictor.lstm.bias_fwd": np.zeros(lstm_hid * 4, dtype=np.float32),
+        "predictor.lstm.weight_ih_bwd": rng.normal(0, 0.08, (lstm_hid * 4, lstm_in)).astype(np.float32),
+        "predictor.lstm.weight_hh_bwd": rng.normal(0, 0.08, (lstm_hid * 4, lstm_hid)).astype(np.float32),
+        "predictor.lstm.bias_bwd": np.zeros(lstm_hid * 4, dtype=np.float32),
+        "predictor.duration_proj.weight": rng.normal(0, 0.08, (max_dur, hidden_dim)).astype(np.float32),
+        "predictor.duration_proj.bias": np.full(max_dur, -0.3, dtype=np.float32),
+        "decoder.conv.weight_g": np.ones((hidden_dim, 1, 1), dtype=np.float32),
+        "decoder.conv.weight_v": rng.normal(0, 0.08, (hidden_dim, hidden_dim, 3)).astype(np.float32),
+        "decoder.conv.bias": np.zeros(hidden_dim, dtype=np.float32),
+        "decoder.adain.fc.weight": rng.normal(0, 0.05, (hidden_dim * 2, style_dim)).astype(np.float32),
+        "decoder.adain.fc.bias": np.zeros(hidden_dim * 2, dtype=np.float32),
+        "decoder.snake.alpha": np.ones(hidden_dim, dtype=np.float32),
+        "generator.ups0.weight": rng.normal(0, 0.05, (hidden_dim, hidden_dim // 2, 8)).astype(np.float32),
+        "generator.ups0.bias": np.zeros(hidden_dim // 2, dtype=np.float32),
+        "generator.ups1.weight": rng.normal(0, 0.05, (hidden_dim // 2, hidden_dim // 4, 6)).astype(np.float32),
+        "generator.ups1.bias": np.zeros(hidden_dim // 4, dtype=np.float32),
+        "generator.conv_post.weight": rng.normal(0, 0.05, (22, hidden_dim // 4, 7)).astype(np.float32),
+        "generator.conv_post.bias": np.full(22, -1.2, dtype=np.float32),
+        "generator.m_source.linear.weight": rng.normal(0, 0.1, (1, 9)).astype(np.float32),
+        "generator.m_source.linear.bias": np.zeros(1, dtype=np.float32),
+    }
 
 
 def export_synthetic(output_dir: Path) -> None:
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(99)
     arch = {
         "hiddenDim": 32,
         "styleDim": 16,
@@ -206,25 +275,7 @@ def export_synthetic(output_dir: Path) -> None:
         },
     }
 
-    raw_state: Dict[str, np.ndarray] = {
-        "text_encoder.embedding.weight": rng.normal(0, 0.08, (178, 32)).astype(np.float32),
-        "bert.encoder.qkv.weight": rng.normal(0, 0.08, (96, 32)).astype(np.float32),
-        "bert.encoder.qkv.bias": np.zeros(96, dtype=np.float32),
-        "decoder.conv.weight_g": np.ones((32, 1, 1), dtype=np.float32),
-        "decoder.conv.weight_v": rng.normal(0, 0.08, (32, 32, 3)).astype(np.float32),
-        "decoder.conv.bias": np.zeros(32, dtype=np.float32),
-        "decoder.adain.fc.weight": rng.normal(0, 0.05, (64, 16)).astype(np.float32),
-        "decoder.adain.fc.bias": np.zeros(64, dtype=np.float32),
-        "decoder.snake.alpha": np.ones(32, dtype=np.float32),
-        "generator.ups0.weight": rng.normal(0, 0.05, (32, 16, 8)).astype(np.float32),
-        "generator.ups0.bias": np.zeros(16, dtype=np.float32),
-        "generator.conv_post.weight": rng.normal(0, 0.05, (22, 8, 7)).astype(np.float32),
-        "generator.conv_post.bias": np.full(22, -1.2, dtype=np.float32),
-        "generator.m_source.linear.weight": rng.normal(0, 0.1, (1, 9)).astype(np.float32),
-        "generator.m_source.linear.bias": np.zeros(1, dtype=np.float32),
-    }
-
-    folded = fold_weight_norm_state_dict(raw_state)
+    folded = fold_weight_norm_state_dict(build_synthetic_raw_state())
     model_path = output_dir / "kokoro-v1-synthetic.koko"
     size, digest = write_koko_bundle(model_path, "kokoro-82m-synthetic", arch, folded)
 
@@ -277,14 +328,7 @@ def export_real(checkpoint_path: Path, config_path: Path, voices_dir: Path | Non
         },
     }
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    flat_state: Dict[str, np.ndarray] = {}
-    for module_name, sub_sd in ckpt.items():
-        for k, v in sub_sd.items():
-            clean_k = k[7:] if k.startswith("module.") else k
-            flat_state[f"{module_name}.{clean_k}"] = v.detach().cpu().numpy()
-
-    folded = fold_weight_norm_state_dict(flat_state)
+    folded = load_folded_checkpoint(checkpoint_path)
     model_path = output_dir / "kokoro-v1.koko"
     size, digest = write_koko_bundle(model_path, "kokoro-82m-v1.0", arch, folded)
 
@@ -313,11 +357,31 @@ def export_real(checkpoint_path: Path, config_path: Path, voices_dir: Path | Non
     print(f"Exported Kokoro-82M bundle: {model_path} ({size / 1e6:.2f} MB, {len(voices_manifest)} voices)")
 
 
-def download_hf_file(url: str, dest: Path) -> Path:
+def download_hf_file(url: str, dest: Path, timeout_sec: float = 60.0) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if not dest.exists():
-        print(f"Downloading {url} -> {dest}")
-        urllib.request.urlretrieve(url, dest)
+    if dest.exists():
+        return dest
+    print(f"Downloading {url} -> {dest}")
+    tmp_path = dest.with_suffix(dest.suffix + ".part")
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
+            expected_len = resp.headers.get("Content-Length")
+            expected = int(expected_len) if expected_len and expected_len.isdigit() else None
+            written = 0
+            with tmp_path.open("wb") as fh:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    written += len(chunk)
+            if expected is not None and written != expected:
+                raise IOError(f"Incomplete download for {url}: got {written}/{expected} bytes")
+        tmp_path.replace(dest)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -346,11 +410,17 @@ def main() -> None:
             cache_dir / "config.json",
         )
         voices_dir = cache_dir / "voices"
-        for vid in sorted(VOICE_ALLOWLIST):
-            download_hf_file(
-                f"https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/voices/{vid}.pt",
-                voices_dir / f"{vid}.pt",
-            )
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [
+                pool.submit(
+                    download_hf_file,
+                    f"https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/voices/{vid}.pt",
+                    voices_dir / f"{vid}.pt",
+                )
+                for vid in sorted(VOICE_ALLOWLIST)
+            ]
+            for fut in futures:
+                fut.result()
         export_real(ckpt, cfg, voices_dir, args.output_dir)
         return
 

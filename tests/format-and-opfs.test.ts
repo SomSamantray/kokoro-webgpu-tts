@@ -127,5 +127,56 @@ describe("OPFS storage degradation and zero-copy WAV assembly", () => {
     const wavBlob = assembleWavBlob(parts, totalBytes, 24000);
     expect(wavBlob.type).toBe("audio/wav");
     expect(wavBlob.size).toBe(44 + totalBytes);
+
+    const wavBuf = await wavBlob.arrayBuffer();
+    const wavHeaderBytes = new Uint8Array(wavBuf, 0, 44);
+    expect(new TextDecoder().decode(wavHeaderBytes.subarray(0, 4))).toBe("RIFF");
+    expect(new TextDecoder().decode(wavHeaderBytes.subarray(8, 12))).toBe("WAVE");
+    const samples = Array.from(new Int16Array(wavBuf, 44));
+    expect(samples).toEqual([0, 16384, -16384, 32767, -32768, 8192, -8192, 0]);
+  });
+
+  it("aborts failed createWritable writes and closes sync handles on error in OpfsWorkspace", async () => {
+    let aborted = false;
+    let closedWritable = false;
+    let removedName = "";
+    const fakeDir = {
+      async getDirectoryHandle() {
+        return fakeDir;
+      },
+      async getFileHandle() {
+        return {
+          async createWritable() {
+            return {
+              async write() {
+                throw new DOMException("Quota exceeded", "QuotaExceededError");
+              },
+              async close() {
+                closedWritable = true;
+              },
+              async abort() {
+                aborted = true;
+              },
+            };
+          },
+        };
+      },
+      async removeEntry(name: string) {
+        removedName = name;
+      },
+      async *keys() {
+        // empty
+      },
+    } as unknown as FileSystemDirectoryHandle;
+
+    const workspace = new OpfsWorkspace();
+    await workspace.init(async () => fakeDir);
+    expect(workspace.isPersistent).toBe(true);
+
+    await workspace.set("kokoro_model_v1.koko", new Uint8Array([1, 2, 3]));
+    expect(aborted).toBe(true);
+    expect(closedWritable).toBe(false);
+    expect(removedName).toBe("kokoro_model_v1.koko");
+    expect(workspace.isPersistent).toBe(false);
   });
 });
