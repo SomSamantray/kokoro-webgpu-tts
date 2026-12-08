@@ -319,11 +319,16 @@ export function App() {
         setHasSpokenCurrentText(true);
         postToWorker({ type: "speak", text, language, voiceId, speed, startParagraph: paragraphIndex });
       } else {
+        const targetIdx = clauses.findIndex((c) => c.paragraphIndex === paragraphIndex);
+        if (targetIdx >= 0) {
+          setActiveClauseId(clauses[targetIdx].clauseId);
+          setActiveClauseIndex(targetIdx);
+        }
         audioRef.current?.flush();
         postToWorker({ type: "jump-paragraph", paragraphIndex });
       }
     },
-    [canSpeak, engineLoaded, hasSpokenCurrentText, language, postToWorker, speed, text, voiceId]
+    [canSpeak, clauses, engineLoaded, hasSpokenCurrentText, language, postToWorker, speed, text, voiceId]
   );
 
   const handleSeekClause = useCallback(

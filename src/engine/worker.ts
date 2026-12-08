@@ -78,11 +78,34 @@ let scheduler: ClausePriorityScheduler | null = null;
 let audioPort: MessagePort | null = null;
 let loadAbort: AbortController | null = null;
 let isPaused = false;
-let synthesisLoopRunning = false;
+let activeLoopPromise: Promise<void> | null = null;
 let currentClauses: DocumentClause[] = [];
 let currentRunGeneration = 0;
 let firstAudioStartTs = 0;
 let sentFirstAudio = false;
+
+async function fetchOptionalManifest(baseUrl: string, signal?: AbortSignal): Promise<RemoteAssetManifest | null> {
+  try {
+    const res = await fetch(`${baseUrl}/manifest.json`, { signal });
+    if (!res.ok) return null;
+    const ct = res.headers.get("content-type") ?? "";
+    if (!ct.includes("json")) return null;
+    const data = (await res.json()) as RemoteAssetManifest;
+    return data && typeof data === "object" && "model" in data ? data : null;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return null;
+  }
+}
+
+function scheduleSynthesisLoop(genId: number): void {
+  const prev = activeLoopPromise ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    if (genId !== currentRunGeneration) return;
+    await runSynthesisLoop(genId);
+  });
+  activeLoopPromise = next;
+}
 
 function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   const out = new ArrayBuffer(bytes.byteLength);
@@ -182,16 +205,7 @@ async function handleLoadEngine(language: PrimaryLanguage, voiceId: string): Pro
       voicePack = new Uint16Array(toOwnedArrayBuffer(cachedVoice));
     } else {
       // Attempt loading versioned remote manifest if hosted; otherwise use bundled miniature Kokoro engine
-      let remoteManifest: RemoteAssetManifest | null = null;
-      try {
-        const mRes = await fetch(`${modelBaseUrl}/manifest.json`, { signal });
-        if (mRes.ok) {
-          remoteManifest = (await mRes.json()) as RemoteAssetManifest;
-        }
-      } catch (err) {
-        if (signal.aborted) throw err;
-        remoteManifest = null;
-      }
+      const remoteManifest = await fetchOptionalManifest(modelBaseUrl, signal);
 
       if (remoteManifest && remoteManifest.model) {
         const modelBytes = await fetchWithProgress(
@@ -267,9 +281,8 @@ async function handleSwitchLanguage(language: PrimaryLanguage, voiceId: string):
 
   try {
     // Check if an external G2P pack is advertised and fetch lazily
-    const mRes = await fetch(`${modelBaseUrl}/manifest.json`).catch(() => null);
-    if (mRes?.ok) {
-      const manifest = (await mRes.json()) as RemoteAssetManifest;
+    const manifest = await fetchOptionalManifest(modelBaseUrl);
+    if (manifest) {
       const g2pEntry = manifest.g2p?.[language];
       if (g2pEntry) {
         await g2p.loadLanguagePack(language, `${modelBaseUrl}/${g2pEntry.path}`);
@@ -278,13 +291,13 @@ async function handleSwitchLanguage(language: PrimaryLanguage, voiceId: string):
       if (vEntry) {
         const cachedV = await opfs.get(`voice_${voiceId}.bin`);
         if (cachedV) {
-          activeVoicePack = new Uint16Array(cachedV.buffer.slice(cachedV.byteOffset, cachedV.byteOffset + cachedV.byteLength));
+          activeVoicePack = new Uint16Array(toOwnedArrayBuffer(cachedV));
         } else {
           const vRes = await fetch(`${modelBaseUrl}/${vEntry.path}`);
           if (!vRes.ok) throw new Error(`Failed to fetch voice pack (${vRes.status})`);
           const vBytes = new Uint8Array(await vRes.arrayBuffer());
           await opfs.set(`voice_${voiceId}.bin`, vBytes);
-          activeVoicePack = new Uint16Array(vBytes.buffer.slice(vBytes.byteOffset, vBytes.byteOffset + vBytes.byteLength));
+          activeVoicePack = new Uint16Array(toOwnedArrayBuffer(vBytes));
         }
       }
     }
@@ -305,76 +318,69 @@ async function handleSwitchLanguage(language: PrimaryLanguage, voiceId: string):
 
 async function runSynthesisLoop(genId: number): Promise<void> {
   if (!engine || !activeVoicePack || !scheduler) return;
-  synthesisLoopRunning = true;
 
   const voiceMeta = getVoiceById(activeVoiceId);
   const langCode: LanguageCode = voiceMeta.language;
 
-  try {
-    while (genId === currentRunGeneration) {
-      if (isPaused) {
-        await new Promise((r) => setTimeout(r, 40));
-        continue;
-      }
-
-      const clause = scheduler.nextClauseToSynthesize();
-      if (!clause) {
-        post({ type: "playback-complete" });
-        break;
-      }
-
-      const { tokenIds } = g2p.tokenize(clause.text, langCode);
-      if (tokenIds.length <= 2) {
-        scheduler.markCached(clause.clauseId);
-        continue;
-      }
-
-      const result = await engine.synthesizeTokens(tokenIds, activeVoicePack, activeSpeed);
-      if (genId !== currentRunGeneration) break;
-
-      const audioSec = result.pcm.length / result.sampleRate;
-      const { rtf, needsPrebuffer } = scheduler.recordTiming(audioSec, result.computeMs);
-
-      // Persist clause-indexed 16-bit PCM to OPFS active recording slot
-      if (opfs.isPersistent) {
-        const pcm16 = float32ToInt16Pcm(result.pcm);
-        await opfs.writeClausePcm16(clause.clauseId, pcm16);
-      }
-      scheduler.markCached(clause.clauseId);
-
-      // Stream transferred Float32Array directly to AudioWorklet via MessagePort
-      if (audioPort) {
-        const copy = result.pcm.slice();
-        audioPort.postMessage(
-          { type: "chunk", clauseId: clause.clauseId, samples: copy },
-          [copy.buffer]
-        );
-      }
-
-      const ttfaMs = !sentFirstAudio ? Math.round(performance.now() - firstAudioStartTs) : undefined;
-      sentFirstAudio = true;
-
-      const clauseIndex = currentClauses.findIndex((c) => c.clauseId === clause.clauseId);
-      post({
-        type: "clause-synthesized",
-        clauseId: clause.clauseId,
-        clauseIndex,
-        paragraphIndex: clause.paragraphIndex,
-        cachedClauseIds: scheduler.getSnapshot().cachedClauseIds
-          ? Array.from(scheduler.getSnapshot().cachedClauseIds)
-          : [],
-        ttfaMs,
-        rtf,
-        gpuMemoryMb: engine.estimatedGpuMemoryMb,
-        bufferingCpu: needsPrebuffer,
-        backendUsed: result.backendUsed,
-      });
-
-      // Yield briefly to allow incoming jump/pause messages to preempt lookahead
-      await new Promise((r) => setTimeout(r, 0));
+  while (genId === currentRunGeneration) {
+    if (isPaused) {
+      await new Promise((r) => setTimeout(r, 40));
+      continue;
     }
-  } finally {
-    synthesisLoopRunning = false;
+
+    const clause = scheduler.nextClauseToSynthesize();
+    if (!clause) {
+      post({ type: "playback-complete" });
+      break;
+    }
+
+    const { tokenIds } = g2p.tokenize(clause.text, langCode);
+    if (tokenIds.length <= 2) {
+      scheduler.markCached(clause.clauseId);
+      continue;
+    }
+
+    const result = await engine.synthesizeTokens(tokenIds, activeVoicePack, activeSpeed);
+    if (genId !== currentRunGeneration) break;
+
+    const audioSec = result.pcm.length / result.sampleRate;
+    const { rtf, needsPrebuffer } = scheduler.recordTiming(audioSec, result.computeMs);
+
+    // Persist clause-indexed 16-bit PCM to OPFS active recording slot
+    if (opfs.isPersistent) {
+      const pcm16 = float32ToInt16Pcm(result.pcm);
+      await opfs.writeClausePcm16(clause.clauseId, pcm16);
+    }
+    scheduler.markCached(clause.clauseId);
+
+    // Stream transferred Float32Array directly to AudioWorklet via MessagePort
+    if (audioPort) {
+      const copy = result.pcm.slice();
+      audioPort.postMessage(
+        { type: "chunk", clauseId: clause.clauseId, samples: copy },
+        [copy.buffer]
+      );
+    }
+
+    const ttfaMs = !sentFirstAudio ? Math.round(performance.now() - firstAudioStartTs) : undefined;
+    sentFirstAudio = true;
+
+    const clauseIndex = currentClauses.findIndex((c) => c.clauseId === clause.clauseId);
+    post({
+      type: "clause-synthesized",
+      clauseId: clause.clauseId,
+      clauseIndex,
+      paragraphIndex: clause.paragraphIndex,
+      cachedClauseIds: Array.from(scheduler.getSnapshot().cachedClauseIds),
+      ttfaMs,
+      rtf,
+      gpuMemoryMb: engine.estimatedGpuMemoryMb,
+      bufferingCpu: needsPrebuffer,
+      backendUsed: result.backendUsed,
+    });
+
+    // Yield briefly to allow incoming jump/pause messages to preempt lookahead
+    await new Promise((r) => setTimeout(r, 0));
   }
 }
 
@@ -392,6 +398,12 @@ async function handleExportWav(): Promise<void> {
   }
 
   try {
+    // Pause streaming loop cleanly before backfilling on the shared static GPU arena
+    isPaused = true;
+    currentRunGeneration++;
+    if (activeLoopPromise) {
+      await activeLoopPromise.catch(() => {});
+    }
     const missing = scheduler.missingClausesForFullExport();
     const total = currentClauses.length;
     let completed = total - missing.length;
@@ -462,11 +474,7 @@ ctx.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
         currentRunGeneration = scheduler!.jumpToParagraph(msg.startParagraph).generationId;
       }
       post({ type: "clauses-ready", clauses: currentClauses });
-      if (!synthesisLoopRunning) {
-        void runSynthesisLoop(currentRunGeneration);
-      } else {
-        setTimeout(() => void runSynthesisLoop(currentRunGeneration), 0);
-      }
+      scheduleSynthesisLoop(currentRunGeneration);
       break;
     }
     case "jump-paragraph": {
@@ -476,7 +484,7 @@ ctx.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       firstAudioStartTs = performance.now();
       audioPort?.postMessage({ type: "flush" });
       currentRunGeneration = scheduler.jumpToParagraph(msg.paragraphIndex).generationId;
-      setTimeout(() => void runSynthesisLoop(currentRunGeneration), 0);
+      scheduleSynthesisLoop(currentRunGeneration);
       break;
     }
     case "jump-clause": {
@@ -484,7 +492,7 @@ ctx.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       isPaused = false;
       audioPort?.postMessage({ type: "flush" });
       currentRunGeneration = scheduler.jumpToClauseIndex(msg.clauseIndex).generationId;
-      setTimeout(() => void runSynthesisLoop(currentRunGeneration), 0);
+      scheduleSynthesisLoop(currentRunGeneration);
       break;
     }
     case "update-voice-speed": {
@@ -495,7 +503,7 @@ ctx.onmessage = async (event: MessageEvent<WorkerInboundMessage>) => {
       await opfs.clearActiveRecording();
       currentRunGeneration = scheduler.invalidateRecording(true);
       if (!isPaused && currentClauses.length > 0) {
-        setTimeout(() => void runSynthesisLoop(currentRunGeneration), 0);
+        scheduleSynthesisLoop(currentRunGeneration);
       }
       break;
     }
