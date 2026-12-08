@@ -1,9 +1,9 @@
 import { expect, test, type Page } from "@playwright/test";
 import { createReadStream, existsSync, statSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 
 const HF_PREFIX = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/";
 const LOCAL_CACHE_DIR = resolve(process.cwd(), ".cache/kokoro-onnx");
@@ -11,7 +11,15 @@ const LOCAL_CACHE_DIR = resolve(process.cwd(), ".cache/kokoro-onnx");
 let cacheServer: Server | null = null;
 let cacheServerBaseUrl = "";
 
+function resolveContainedCachePath(relPath: string): string | null {
+  const localPath = resolve(LOCAL_CACHE_DIR, relPath);
+  const rel = relative(LOCAL_CACHE_DIR, localPath);
+  if (rel.startsWith("..") || isAbsolute(rel)) return null;
+  return localPath;
+}
+
 test.beforeAll(async () => {
+  await mkdir("test-results", { recursive: true });
   cacheServer = createServer((req, res) => {
     const corsHeaders = {
       "access-control-allow-origin": "*",
@@ -24,8 +32,8 @@ test.beforeAll(async () => {
       return;
     }
     const rel = (req.url ?? "/").replace(/^\/+/, "").split("?")[0];
-    const localPath = resolve(LOCAL_CACHE_DIR, rel);
-    if (!localPath.startsWith(LOCAL_CACHE_DIR) || !existsSync(localPath)) {
+    const localPath = resolveContainedCachePath(rel);
+    if (!localPath || !existsSync(localPath)) {
       res.writeHead(404, corsHeaders);
       res.end("Not Found");
       return;
@@ -56,8 +64,8 @@ async function routeCachedKokoroAssets(page: Page): Promise<void> {
   await page.route(`${HF_PREFIX}**`, async (route) => {
     const url = route.request().url();
     const rel = url.slice(HF_PREFIX.length).split("?")[0];
-    const localPath = resolve(LOCAL_CACHE_DIR, rel);
-    if (existsSync(localPath)) {
+    const localPath = resolveContainedCachePath(rel);
+    if (localPath && existsSync(localPath)) {
       await route.fulfill({
         status: 302,
         headers: {
@@ -228,7 +236,16 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await page.getByTestId("engine-details-toggle").click();
     const details = page.getByTestId("engine-details-panel");
     await expect(details).toBeVisible();
-    await expect(details).toContainText(/webgpu-f16|webgpu-f32|wasm-simd/);
+    const hasWebGpuAdapter = await page.evaluate(async () => {
+      const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
+      if (!gpu) return false;
+      try {
+        return Boolean(await gpu.requestAdapter());
+      } catch {
+        return false;
+      }
+    });
+    await expect(details).toContainText(hasWebGpuAdapter ? /webgpu-f16|webgpu-f32/ : /wasm-simd/);
     await expect(details).toContainText("ms", { timeout: 45_000 });
     console.log("[Engine Details WebGPU]", await details.textContent());
     await page.screenshot({ path: "test-results/desktop-listening.png", fullPage: false });
@@ -449,5 +466,43 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await page.getByTestId("mobile-controls-trigger").click();
     await expect(page.getByTestId("mobile-controls-sheet")).toBeVisible();
     await page.screenshot({ path: "test-results/mobile-sheet.png", fullPage: false });
+  });
+
+  test("surfaces retryable load error without synthetic fallback when offline, and recovers on Retry", async ({
+    page,
+  }) => {
+    let blockNetwork = true;
+    await page.route(`${HF_PREFIX}**`, async (route) => {
+      if (blockNetwork) {
+        await route.abort("internetdisconnected");
+        return;
+      }
+      const url = route.request().url();
+      const rel = url.slice(HF_PREFIX.length).split("?")[0];
+      const localPath = resolveContainedCachePath(rel);
+      if (localPath && existsSync(localPath)) {
+        await route.fulfill({
+          status: 302,
+          headers: {
+            location: `${cacheServerBaseUrl}${rel}`,
+            "access-control-allow-origin": "*",
+            "access-control-allow-private-network": "true",
+          },
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/");
+    await page.getByTestId("load-engine-btn").click();
+    await expect(page.getByTestId("load-error")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("speak-btn")).toHaveCount(0);
+
+    blockNetwork = false;
+    await page.getByRole("button", { name: "Retry" }).click();
+    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId("load-error")).toHaveCount(0);
   });
 });

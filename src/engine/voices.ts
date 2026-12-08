@@ -57,3 +57,10 @@ export function voicesForLanguage(lang: PrimaryLanguage): VoiceOption[] {
 export function getVoiceById(id: string): VoiceOption {
   return VOICE_CATALOG.find((v) => v.id === id) ?? VOICE_CATALOG[0];
 }
+
+export function assertValidVoiceId(id: string): string {
+  if (!/^[a-z]{2}_[a-z0-9_]+$/.test(id) || !VOICE_CATALOG.some((v) => v.id === id)) {
+    throw new Error(`Unsupported voice identifier: ${id}`);
+  }
+  return id;
+}

@@ -129,11 +129,12 @@ export class OpfsWorkspace implements DictCache, RecordingChunkStore {
     }
   }
 
-  async hasCacheEntry(key: string): Promise<boolean> {
+  async hasCacheEntry(key: string, minBytes = 1): Promise<boolean> {
     if (!this.cacheDir) return false;
     try {
-      await this.cacheDir.getFileHandle(sanitizeFilename(key));
-      return true;
+      const fh = await this.cacheDir.getFileHandle(sanitizeFilename(key));
+      const file = await fh.getFile();
+      return file.size >= minBytes;
     } catch {
       return false;
     }

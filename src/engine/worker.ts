@@ -14,11 +14,11 @@ import {
 } from "./kokoro-onnx";
 import { probeDeviceCapabilities, type DeviceCapabilityProfile, type ExecutionTier } from "./probe";
 import { ClausePriorityScheduler } from "./scheduler";
-import { getVoiceById } from "./voices";
+import { assertValidVoiceId, getVoiceById } from "./voices";
 
 export type WorkerInboundMessage =
   | { type: "init"; modelBaseUrl: string; audioPort?: MessagePort }
-  | { type: "load-engine"; language: PrimaryLanguage; voiceId: string }
+  | { type: "load-engine"; language: PrimaryLanguage; voiceId: string; modelBaseUrl?: string }
   | { type: "cancel-load" }
   | { type: "switch-language"; language: PrimaryLanguage; voiceId: string }
   | { type: "speak"; text: string; language: PrimaryLanguage; voiceId: string; speed: number; startParagraph?: number }
@@ -37,7 +37,6 @@ export type WorkerOutboundMessage =
       opfsPersistent: boolean;
       opfsReason: string | null;
       modelCachedInOpfs: boolean;
-      modelApproxMb: number;
     }
   | { type: "load-progress"; phase: string; percent: number }
   | {
@@ -46,6 +45,7 @@ export type WorkerOutboundMessage =
       voiceId: string;
       gpuMemoryMb: number;
       backendUsed: ExecutionTier;
+      profile?: DeviceCapabilityProfile;
     }
   | { type: "load-error"; message: string; duringLanguageSwitch?: PrimaryLanguage }
   | { type: "synthesis-error"; message: string }
@@ -70,6 +70,8 @@ const ctx: DedicatedWorkerGlobalScope = self as unknown as DedicatedWorkerGlobal
 const opfs = new OpfsWorkspace();
 const g2p = new BrowserG2PManager(opfs);
 
+const MIN_MODEL_BYTES = 10_000_000;
+
 let modelBaseUrl = DEFAULT_HF_MODEL_BASE_URL;
 let profile: DeviceCapabilityProfile | null = null;
 let selectedSpec: KokoroModelSpec = WASM_Q8_MODEL_SPEC;
@@ -86,7 +88,10 @@ let loadAbort: AbortController | null = null;
 let currentLoadGeneration = 0;
 let switchAbort: AbortController | null = null;
 let currentSwitchGeneration = 0;
-let isPaused = false;
+let isPaused = true;
+let isExportingWav = false;
+let userPausedDuringExport = false;
+let resumeRequestedDuringExport = false;
 let pauseResumeResolver: (() => void) | null = null;
 let activeLoopPromise: Promise<void> | null = null;
 let activeLoopGen = -1;
@@ -123,19 +128,6 @@ function reportOpfsDegradedIfNeeded(): void {
   }
 }
 
-function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  if (
-    bytes.buffer instanceof ArrayBuffer &&
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength
-  ) {
-    return bytes.buffer;
-  }
-  const out = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(out).set(bytes);
-  return out;
-}
-
 async function stopActiveSynthesisLoop(): Promise<void> {
   currentRunGeneration++;
   wakePauseWaiter();
@@ -166,8 +158,34 @@ function scheduleSynthesisLoop(genId: number): void {
   activeLoopPromise = next;
 }
 
+function sanitizeModelBaseUrl(baseUrl?: string): string {
+  const raw = (baseUrl || DEFAULT_HF_MODEL_BASE_URL).trim();
+  const origin =
+    typeof self !== "undefined" && self.location?.origin && self.location.origin !== "null"
+      ? self.location.origin
+      : "https://huggingface.co";
+  const parsed = new URL(raw, origin);
+  const isLocalHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+  if (parsed.protocol !== "https:" && !isLocalHttp) {
+    throw new Error(`Unsupported model base URL protocol: ${parsed.protocol}`);
+  }
+  return parsed.href.replace(/\/+$/, "");
+}
+
+function buildCpuFallbackProfile(base: DeviceCapabilityProfile): DeviceCapabilityProfile {
+  return {
+    ...base,
+    tier: "wasm-simd",
+    adapterName: "WASM SIMD CPU",
+    hasShaderF16: false,
+    footerLabel: "Local CPU fallback",
+  };
+}
+
 async function handleInit(baseUrl: string, port?: MessagePort): Promise<void> {
-  modelBaseUrl = (baseUrl || DEFAULT_HF_MODEL_BASE_URL).replace(/\/+$/, "");
+  modelBaseUrl = sanitizeModelBaseUrl(baseUrl);
   if (port) {
     audioPort = port;
   }
@@ -180,17 +198,22 @@ async function handleInit(baseUrl: string, port?: MessagePort): Promise<void> {
   initPromise = (async () => {
     const [, probed] = await Promise.all([opfs.init(), probeDeviceCapabilities()]);
     profile = probed.profile;
-    // Release the probe device immediately so ONNX Runtime Web owns its WebGPU device cleanly
     probed.device?.destroy?.();
     selectedSpec = selectModelSpec(profile);
     scheduler = new ClausePriorityScheduler(profile.tier, profile.lookaheadClauses);
 
     const [primaryCached, fallbackCached] = await Promise.all([
-      opfs.hasCacheEntry(selectedSpec.opfsKey),
+      opfs.hasCacheEntry(selectedSpec.opfsKey, MIN_MODEL_BYTES),
       selectedSpec.opfsKey !== WASM_Q8_MODEL_SPEC.opfsKey
-        ? opfs.hasCacheEntry(WASM_Q8_MODEL_SPEC.opfsKey)
+        ? opfs.hasCacheEntry(WASM_Q8_MODEL_SPEC.opfsKey, MIN_MODEL_BYTES)
         : Promise.resolve(false),
     ]);
+
+    if (!primaryCached && fallbackCached) {
+      selectedSpec = WASM_Q8_MODEL_SPEC;
+      profile = buildCpuFallbackProfile(profile);
+      scheduler = new ClausePriorityScheduler("wasm-simd", profile.lookaheadClauses);
+    }
 
     post({
       type: "ready-probe",
@@ -198,9 +221,11 @@ async function handleInit(baseUrl: string, port?: MessagePort): Promise<void> {
       opfsPersistent: opfs.isPersistent,
       opfsReason: opfs.unavailableReason,
       modelCachedInOpfs: primaryCached || fallbackCached,
-      modelApproxMb: selectedSpec.approxMb,
     });
-  })();
+  })().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
 
   await initPromise;
 }
@@ -221,7 +246,9 @@ async function fetchWithProgress(
     throw new Error(`Unexpected HTML response instead of model binary at ${url}`);
   }
 
-  const total = Number(res.headers.get("content-length")) || fallbackTotal;
+  const contentLength = Number(res.headers.get("content-length"));
+  const hasKnownLength = Number.isInteger(contentLength) && contentLength > 0;
+  const total = hasKnownLength ? contentLength : fallbackTotal;
   const emitProgress = (pct: number) => {
     if (loadGen !== undefined && loadGen !== currentLoadGeneration) return;
     post({ type: "load-progress", phase, percent: pct });
@@ -234,13 +261,23 @@ async function fetchWithProgress(
   }
 
   const reader = res.body.getReader();
+  let preallocated: Uint8Array | null = hasKnownLength ? new Uint8Array(contentLength) : null;
   const chunks: Uint8Array[] = [];
   let loaded = 0;
   let lastPercent = -1;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    chunks.push(value);
+    if (preallocated !== null) {
+      if (loaded + value.byteLength <= preallocated.byteLength) {
+        preallocated.set(value, loaded);
+      } else {
+        chunks.push(preallocated.subarray(0, loaded), value);
+        preallocated = null;
+      }
+    } else {
+      chunks.push(value);
+    }
     loaded += value.byteLength;
     const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
     if (pct !== lastPercent) {
@@ -249,43 +286,57 @@ async function fetchWithProgress(
     }
   }
 
+  if (preallocated !== null) {
+    if (hasKnownLength && !res.headers.get("content-encoding") && loaded < contentLength) {
+      throw new Error(`Incomplete download for ${url} (${loaded} of ${contentLength} bytes)`);
+    }
+    emitProgress(100);
+    return loaded === preallocated.byteLength ? preallocated : preallocated.subarray(0, loaded);
+  }
+
   const out = new Uint8Array(loaded);
   let off = 0;
   for (const c of chunks) {
     out.set(c, off);
     off += c.byteLength;
   }
+  chunks.length = 0;
   emitProgress(100);
   return out;
 }
 
 async function ensureVoicePackLoaded(voiceId: string, signal?: AbortSignal): Promise<Float32Array> {
-  if (activeVoicePack && loadedVoiceId === voiceId) {
+  const validVoiceId = assertValidVoiceId(voiceId);
+  if (activeVoicePack && loadedVoiceId === validVoiceId) {
     return activeVoicePack;
   }
 
-  const cacheKey = `voice_f32_${voiceId}.bin`;
+  const cacheKey = `voice_f32_${validVoiceId}.bin`;
   const cached = await opfs.get(cacheKey);
   if (cached && cached.byteLength >= MIN_VOICE_BYTES && cached.byteLength % 4 === 0) {
-    activeVoicePack = new Float32Array(toOwnedArrayBuffer(cached));
-    loadedVoiceId = voiceId;
+    activeVoicePack =
+      cached.byteOffset % 4 === 0
+        ? new Float32Array(cached.buffer, cached.byteOffset, cached.byteLength / 4)
+        : new Float32Array(cached.slice().buffer);
+    loadedVoiceId = validVoiceId;
     return activeVoicePack;
   }
 
-  const voiceUrl = `${modelBaseUrl}/voices/${voiceId}.bin`;
+  const voiceUrl = `${modelBaseUrl}/voices/${validVoiceId}.bin`;
   const res = await fetch(voiceUrl, { signal });
   if (!res.ok) {
-    throw new Error(`Failed to download voice "${voiceId}" (HTTP ${res.status})`);
+    throw new Error(`Failed to download voice "${validVoiceId}" (HTTP ${res.status})`);
   }
-  const bytes = new Uint8Array(await res.arrayBuffer());
+  const buf = await res.arrayBuffer();
+  const bytes = new Uint8Array(buf);
   if (bytes.byteLength < MIN_VOICE_BYTES || bytes.byteLength % 4 !== 0) {
-    throw new Error(`Invalid voice pack "${voiceId}" (${bytes.byteLength} bytes)`);
+    throw new Error(`Invalid voice pack "${validVoiceId}" (${bytes.byteLength} bytes)`);
   }
 
   await opfs.set(cacheKey, bytes);
   reportOpfsDegradedIfNeeded();
-  activeVoicePack = new Float32Array(toOwnedArrayBuffer(bytes));
-  loadedVoiceId = voiceId;
+  activeVoicePack = new Float32Array(buf);
+  loadedVoiceId = validVoiceId;
   return activeVoicePack;
 }
 
@@ -295,7 +346,7 @@ async function loadModelBytesForSpec(
   loadGen: number
 ): Promise<{ bytes: Uint8Array; fromCache: boolean }> {
   const cached = await opfs.get(spec.opfsKey);
-  if (cached && cached.byteLength > 10_000_000) {
+  if (cached && cached.byteLength >= MIN_MODEL_BYTES) {
     if (loadGen === currentLoadGeneration) {
       post({ type: "load-progress", phase: "Loading cached Kokoro-82M from browser storage", percent: 80 });
     }
@@ -312,6 +363,9 @@ async function loadModelBytesForSpec(
   if (signal.aborted || loadGen !== currentLoadGeneration) {
     return { bytes, fromCache: false };
   }
+  if (bytes.byteLength < MIN_MODEL_BYTES) {
+    throw new Error(`Downloaded model binary is unexpectedly small (${bytes.byteLength} bytes)`);
+  }
 
   if (loadGen === currentLoadGeneration) {
     post({ type: "load-progress", phase: "Caching model locally in browser storage", percent: 90 });
@@ -326,7 +380,11 @@ async function createSessionWithFallback(
   signal: AbortSignal,
   loadGen: number
 ): Promise<KokoroOnnxEngine> {
-  const { bytes, fromCache } = await loadModelBytesForSpec(spec, signal, loadGen);
+  let primaryBytes: Uint8Array | null = null;
+  {
+    const loaded = await loadModelBytesForSpec(spec, signal, loadGen);
+    primaryBytes = loaded.bytes;
+  }
   if (signal.aborted || loadGen !== currentLoadGeneration) {
     throw new DOMException("Aborted", "AbortError");
   }
@@ -340,23 +398,53 @@ async function createSessionWithFallback(
   });
 
   try {
-    return await KokoroOnnxEngine.create(bytes, profile!, spec.executionProviders);
+    return await KokoroOnnxEngine.create(primaryBytes, profile!, spec.executionProviders);
   } catch (err) {
-    if (fromCache) {
+    primaryBytes = null;
+    if (!signal.aborted) {
       await opfs.deleteCacheEntry(spec.opfsKey);
     }
-    if (spec.opfsKey !== WASM_Q8_MODEL_SPEC.opfsKey && !signal.aborted) {
+    if (spec.opfsKey !== WASM_Q8_MODEL_SPEC.opfsKey && !signal.aborted && loadGen === currentLoadGeneration) {
       console.warn("[KokoroWorker] Primary WebGPU model failed; retrying with Q8 WASM SIMD model:", err);
       const q8 = await loadModelBytesForSpec(WASM_Q8_MODEL_SPEC, signal, loadGen);
-      return await KokoroOnnxEngine.create(q8.bytes, profile!, WASM_Q8_MODEL_SPEC.executionProviders);
+      if (signal.aborted || loadGen !== currentLoadGeneration) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      try {
+        return await KokoroOnnxEngine.create(q8.bytes, profile!, WASM_Q8_MODEL_SPEC.executionProviders);
+      } catch (q8Err) {
+        if (!signal.aborted) {
+          await opfs.deleteCacheEntry(WASM_Q8_MODEL_SPEC.opfsKey);
+        }
+        throw q8Err;
+      }
     }
     throw err;
   }
 }
 
-async function handleLoadEngine(language: PrimaryLanguage, voiceId: string, loadGen: number): Promise<void> {
+async function handleLoadEngine(
+  language: PrimaryLanguage,
+  voiceId: string,
+  loadGen: number,
+  explicitBaseUrl?: string
+): Promise<void> {
+  if (explicitBaseUrl) {
+    modelBaseUrl = sanitizeModelBaseUrl(explicitBaseUrl);
+  }
   if (!profile) {
     await handleInit(modelBaseUrl);
+  }
+  if (loadGen !== currentLoadGeneration) return;
+
+  const validVoiceId = assertValidVoiceId(voiceId);
+
+  isPaused = true;
+  await stopActiveSynthesisLoop();
+  audioPort?.postMessage({ type: "flush" });
+  if (engine) {
+    await engine.destroy();
+    engine = null;
   }
   if (loadGen !== currentLoadGeneration) return;
 
@@ -369,7 +457,7 @@ async function handleLoadEngine(language: PrimaryLanguage, voiceId: string, load
 
     const [created, voicePack] = await Promise.all([
       createSessionWithFallback(selectedSpec, signal, loadGen),
-      ensureVoicePackLoaded(voiceId, signal),
+      ensureVoicePackLoaded(validVoiceId, signal),
     ]);
 
     if (signal.aborted || loadGen !== currentLoadGeneration) {
@@ -377,21 +465,17 @@ async function handleLoadEngine(language: PrimaryLanguage, voiceId: string, load
       return;
     }
 
-    await engine?.destroy();
     engine = created;
     activeVoicePack = voicePack;
-    loadedVoiceId = voiceId;
+    loadedVoiceId = validVoiceId;
     activeLanguage = language;
-    activeVoiceId = voiceId;
+    activeVoiceId = validVoiceId;
 
+    let downgradedProfile: DeviceCapabilityProfile | undefined;
     if (created.backendUsed === "wasm-simd" && profile && profile.tier !== "wasm-simd") {
-      profile = {
-        ...profile,
-        tier: "wasm-simd",
-        adapterName: "WASM SIMD CPU",
-        hasShaderF16: false,
-        footerLabel: "Local CPU fallback",
-      };
+      selectedSpec = WASM_Q8_MODEL_SPEC;
+      profile = buildCpuFallbackProfile(profile);
+      downgradedProfile = profile;
       scheduler = new ClausePriorityScheduler("wasm-simd", profile.lookaheadClauses);
     }
 
@@ -399,18 +483,23 @@ async function handleLoadEngine(language: PrimaryLanguage, voiceId: string, load
     post({
       type: "engine-loaded",
       language,
-      voiceId,
+      voiceId: validVoiceId,
       gpuMemoryMb: engine.estimatedMemoryMb,
       backendUsed: engine.backendUsed,
+      ...(downgradedProfile ? { profile: downgradedProfile } : {}),
     });
   } catch (err) {
-    if (loadGen !== currentLoadGeneration) return;
     if (signal.aborted) {
       post({ type: "load-error", message: "Download canceled." });
       return;
     }
+    if (loadGen !== currentLoadGeneration) return;
     const msg = err instanceof Error ? err.message : String(err);
     post({ type: "load-error", message: msg });
+  } finally {
+    if (loadAbort === controller) {
+      loadAbort = null;
+    }
   }
 }
 
@@ -432,15 +521,16 @@ async function handleSwitchLanguage(
   const signal = controller.signal;
 
   try {
-    await ensureVoicePackLoaded(voiceId, signal);
+    const validVoiceId = assertValidVoiceId(voiceId);
+    await ensureVoicePackLoaded(validVoiceId, signal);
     if (signal.aborted || switchGen !== currentSwitchGeneration) return;
 
     activeLanguage = language;
-    activeVoiceId = voiceId;
+    activeVoiceId = validVoiceId;
     post({
       type: "engine-loaded",
       language,
-      voiceId,
+      voiceId: validVoiceId,
       gpuMemoryMb: engine?.estimatedMemoryMb ?? 0,
       backendUsed: engine?.backendUsed ?? profile?.tier ?? "wasm-simd",
     });
@@ -467,6 +557,7 @@ async function runSynthesisLoop(genId: number): Promise<void> {
 
     const clause = scheduler.nextClauseToSynthesize();
     if (!clause) {
+      isPaused = true;
       post({ type: "playback-complete" });
       break;
     }
@@ -544,19 +635,22 @@ async function handleExportWav(msg: {
     return;
   }
 
-  const wasPlaying = !isPaused;
+  const wasPlaying = !isPaused && activeLoopGen === currentRunGeneration;
+  isExportingWav = true;
+  userPausedDuringExport = false;
+  resumeRequestedDuringExport = false;
   try {
-    // Pause streaming loop cleanly before backfilling on the shared ONNX session
     isPaused = true;
     await stopActiveSynthesisLoop();
 
     if (msg.text !== undefined) {
       const targetLang = msg.language ?? activeLanguage;
-      const targetVoice = msg.voiceId ?? activeVoiceId;
+      const targetVoice = assertValidVoiceId(msg.voiceId ?? activeVoiceId);
+      const targetSpeed = msg.speed ?? activeSpeed;
+      await ensureVoicePackLoaded(targetVoice);
       activeLanguage = targetLang;
       activeVoiceId = targetVoice;
-      activeSpeed = msg.speed ?? activeSpeed;
-      await ensureVoicePackLoaded(targetVoice);
+      activeSpeed = targetSpeed;
       currentClauses = splitIntoClauses(msg.text, getVoiceById(targetVoice).primaryLanguage, {
         openingMaxChars: profile?.openingMaxChars,
         steadyMaxChars: profile?.steadyMaxChars,
@@ -564,6 +658,8 @@ async function handleExportWav(msg: {
       await opfs.clearActiveRecording();
       currentRunGeneration = scheduler.setDocument(currentClauses);
       post({ type: "clauses-ready", clauses: currentClauses });
+    } else if (loadedVoiceId !== activeVoiceId) {
+      await ensureVoicePackLoaded(activeVoiceId);
     }
 
     const missing = scheduler.missingClausesForFullExport();
@@ -598,45 +694,56 @@ async function handleExportWav(msg: {
   } catch (err) {
     post({ type: "export-error", message: err instanceof Error ? err.message : String(err) });
   } finally {
-    if (wasPlaying && currentClauses.length > 0) {
+    isExportingWav = false;
+    const shouldResume = (wasPlaying && !userPausedDuringExport) || resumeRequestedDuringExport;
+    userPausedDuringExport = false;
+    resumeRequestedDuringExport = false;
+    if (shouldResume && currentClauses.length > 0) {
       isPaused = false;
       scheduleSynthesisLoop(currentRunGeneration);
     }
   }
 }
 
-async function processQueuedMessage(msg: WorkerInboundMessage, transferredPort?: MessagePort): Promise<void> {
+async function processQueuedMessage(
+  msg: WorkerInboundMessage,
+  transferredPort?: MessagePort,
+  enqueuedGen?: number
+): Promise<void> {
   switch (msg.type) {
     case "init":
       await handleInit(msg.modelBaseUrl, msg.audioPort ?? transferredPort);
       break;
     case "load-engine": {
-      const loadGen = currentLoadGeneration;
-      await handleLoadEngine(msg.language, msg.voiceId, loadGen);
+      const loadGen = enqueuedGen ?? currentLoadGeneration;
+      if (loadGen !== currentLoadGeneration) return;
+      await handleLoadEngine(msg.language, msg.voiceId, loadGen, msg.modelBaseUrl);
       break;
     }
     case "switch-language": {
-      const switchGen = currentSwitchGeneration;
+      const switchGen = enqueuedGen ?? currentSwitchGeneration;
+      if (switchGen !== currentSwitchGeneration) return;
       await handleSwitchLanguage(msg.language, msg.voiceId, switchGen);
       break;
     }
     case "speak": {
+      const validVoiceId = assertValidVoiceId(msg.voiceId);
       if (!engine) {
-        currentLoadGeneration++;
+        const loadGen = ++currentLoadGeneration;
         loadAbort?.abort();
-        await handleLoadEngine(msg.language, msg.voiceId, currentLoadGeneration);
+        await handleLoadEngine(msg.language, validVoiceId, loadGen);
         if (!engine) return;
       }
       await stopActiveSynthesisLoop();
+      await ensureVoicePackLoaded(validVoiceId);
       activeLanguage = msg.language;
-      activeVoiceId = msg.voiceId;
+      activeVoiceId = validVoiceId;
       activeSpeed = msg.speed;
-      await ensureVoicePackLoaded(msg.voiceId);
       isPaused = false;
       sentFirstAudio = false;
       firstAudioStartTs = performance.now();
 
-      currentClauses = splitIntoClauses(msg.text, getVoiceById(msg.voiceId).primaryLanguage, {
+      currentClauses = splitIntoClauses(msg.text, getVoiceById(validVoiceId).primaryLanguage, {
         openingMaxChars: profile?.openingMaxChars,
         steadyMaxChars: profile?.steadyMaxChars,
       });
@@ -675,10 +782,11 @@ async function processQueuedMessage(msg: WorkerInboundMessage, transferredPort?:
     }
     case "update-voice-speed": {
       if (!scheduler) return;
+      const validVoiceId = assertValidVoiceId(msg.voiceId);
       await stopActiveSynthesisLoop();
-      activeVoiceId = msg.voiceId;
+      await ensureVoicePackLoaded(validVoiceId);
+      activeVoiceId = validVoiceId;
       activeSpeed = msg.speed;
-      await ensureVoicePackLoaded(msg.voiceId);
       audioPort?.postMessage({ type: "flush" });
       await opfs.clearActiveRecording();
       currentRunGeneration = scheduler.invalidateRecording(true);
@@ -711,14 +819,28 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
   if (!msg) return;
 
   if (msg.type === "cancel-load") {
+    currentLoadGeneration++;
+    const hadActiveAbort = loadAbort !== null;
     loadAbort?.abort();
+    if (!hadActiveAbort) {
+      post({ type: "load-error", message: "Download canceled." });
+    }
     return;
   }
   if (msg.type === "pause") {
     isPaused = true;
+    if (isExportingWav) {
+      userPausedDuringExport = true;
+      resumeRequestedDuringExport = false;
+    }
     return;
   }
   if (msg.type === "resume") {
+    if (isExportingWav) {
+      resumeRequestedDuringExport = true;
+      userPausedDuringExport = false;
+      return;
+    }
     isPaused = false;
     wakePauseWaiter();
     if (activeLoopGen !== currentRunGeneration && currentClauses.length > 0 && engine && scheduler) {
@@ -727,18 +849,19 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
     return;
   }
 
+  let enqueuedGen: number | undefined;
   if (msg.type === "load-engine") {
-    currentLoadGeneration++;
+    enqueuedGen = ++currentLoadGeneration;
     loadAbort?.abort();
   } else if (msg.type === "switch-language") {
-    currentSwitchGeneration++;
+    enqueuedGen = ++currentSwitchGeneration;
     switchAbort?.abort();
   }
 
   const transferredPort = event.ports[0];
   messageQueue = messageQueue
     .catch(() => {})
-    .then(() => processQueuedMessage(msg, transferredPort))
+    .then(() => processQueuedMessage(msg, transferredPort, enqueuedGen))
     .catch((err) => {
       post({
         type: "synthesis-error",

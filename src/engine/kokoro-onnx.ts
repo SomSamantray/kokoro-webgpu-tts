@@ -1,53 +1,22 @@
 import * as ort from "onnxruntime-web/webgpu";
+import {
+  KOKORO_SAMPLE_RATE,
+  VOICE_ROW_FLOATS,
+  extractVoiceStyleF32,
+} from "./model-spec";
 import type { DeviceCapabilityProfile, ExecutionTier } from "./probe";
 
-export const DEFAULT_HF_MODEL_BASE_URL =
-  "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main";
-
-export const VOICE_ROW_FLOATS = 256;
-export const MAX_VOICE_ROWS = 510;
-export const MIN_VOICE_BYTES = MAX_VOICE_ROWS * VOICE_ROW_FLOATS * 4;
-export const KOKORO_SAMPLE_RATE = 24000;
-
-export interface KokoroModelSpec {
-  modelPath: string;
-  opfsKey: string;
-  approxMb: number;
-  executionProviders: ("webgpu" | "wasm")[];
-}
-
-export const WEBGPU_FP32_MODEL_SPEC: KokoroModelSpec = {
-  modelPath: "onnx/model.onnx",
-  opfsKey: "kokoro_onnx_fp32_v1.onnx",
-  approxMb: 326,
-  executionProviders: ["webgpu"],
-};
-
-export const WASM_Q8_MODEL_SPEC: KokoroModelSpec = {
-  modelPath: "onnx/model_quantized.onnx",
-  opfsKey: "kokoro_onnx_q8_v1.onnx",
-  approxMb: 92,
-  executionProviders: ["wasm"],
-};
-
-export function selectModelSpec(profile: DeviceCapabilityProfile): KokoroModelSpec {
-  // kokoro-82m model_fp16.onnx overflows InstanceNorm1d(eps=1e-5) to NaN on WebGPU shader-f16;
-  // desktop WebGPU uses exact FP32 model.onnx while mobile and CPU fallback use compact 92 MB Q8 WASM.
-  if (!profile.isMobile && (profile.tier === "webgpu-f16" || profile.tier === "webgpu-f32")) {
-    return WEBGPU_FP32_MODEL_SPEC;
-  }
-  return WASM_Q8_MODEL_SPEC;
-}
-
-export function extractVoiceStyleF32(voicePackF32: Float32Array, phonemeCount: number): Float32Array {
-  const availableRows = Math.floor(voicePackF32.length / VOICE_ROW_FLOATS);
-  if (availableRows <= 0) {
-    throw new Error(`Invalid voice pack length: ${voicePackF32.length} floats`);
-  }
-  const rowIdx = Math.max(0, Math.min(availableRows - 1, phonemeCount));
-  const offset = rowIdx * VOICE_ROW_FLOATS;
-  return voicePackF32.subarray(offset, offset + VOICE_ROW_FLOATS);
-}
+export {
+  DEFAULT_HF_MODEL_BASE_URL,
+  KOKORO_SAMPLE_RATE,
+  MIN_VOICE_BYTES,
+  VOICE_ROW_FLOATS,
+  WASM_Q8_MODEL_SPEC,
+  WEBGPU_FP32_MODEL_SPEC,
+  extractVoiceStyleF32,
+  selectModelSpec,
+  type KokoroModelSpec,
+} from "./model-spec";
 
 export interface OnnxClauseResult {
   pcm: Float32Array;
@@ -55,6 +24,8 @@ export interface OnnxClauseResult {
   computeMs: number;
   backendUsed: ExecutionTier;
 }
+
+declare const __ORT_VERSION__: string | undefined;
 
 let ortEnvConfigured = false;
 
@@ -64,7 +35,8 @@ function configureOrtEnv(): void {
     typeof self !== "undefined" && self.location?.origin && self.location.origin !== "null"
       ? self.location.origin
       : "";
-  ort.env.wasm.wasmPaths = `${origin}/ort/`;
+  const ortVersion = typeof __ORT_VERSION__ === "string" && __ORT_VERSION__ ? `${__ORT_VERSION__}/` : "";
+  ort.env.wasm.wasmPaths = `${origin}/ort/${ortVersion}`;
   ort.env.wasm.proxy = false;
   const isolated = typeof self !== "undefined" && Boolean((self as { crossOriginIsolated?: boolean }).crossOriginIsolated);
   const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 1;
@@ -73,7 +45,6 @@ function configureOrtEnv(): void {
 }
 
 export class KokoroOnnxEngine {
-  readonly profile: DeviceCapabilityProfile;
   readonly modelBytesLength: number;
   private session: ort.InferenceSession;
   private readonly outputName: string;
@@ -82,12 +53,10 @@ export class KokoroOnnxEngine {
 
   private constructor(
     session: ort.InferenceSession,
-    profile: DeviceCapabilityProfile,
     modelBytesLength: number,
     activeBackend: ExecutionTier
   ) {
     this.session = session;
-    this.profile = profile;
     this.modelBytesLength = modelBytesLength;
     this.outputName = session.outputNames[0] ?? "waveform";
     this.activeBackend = activeBackend;
@@ -100,6 +69,7 @@ export class KokoroOnnxEngine {
   ): Promise<KokoroOnnxEngine> {
     configureOrtEnv();
     const wantsWebGpu = executionProviders.includes("webgpu") && profile.tier !== "wasm-simd";
+    const allowsWasm = executionProviders.includes("wasm");
 
     if (wantsWebGpu) {
       try {
@@ -107,8 +77,11 @@ export class KokoroOnnxEngine {
           executionProviders: ["webgpu"],
           graphOptimizationLevel: "all",
         });
-        return new KokoroOnnxEngine(session, profile, modelBytes.byteLength, profile.tier);
+        return new KokoroOnnxEngine(session, modelBytes.byteLength, profile.tier);
       } catch (gpuErr) {
+        if (!allowsWasm) {
+          throw gpuErr;
+        }
         console.warn("[KokoroOnnxEngine] WebGPU session creation failed; falling back to WASM SIMD:", gpuErr);
       }
     }
@@ -117,7 +90,7 @@ export class KokoroOnnxEngine {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
     });
-    return new KokoroOnnxEngine(wasmSession, profile, modelBytes.byteLength, "wasm-simd");
+    return new KokoroOnnxEngine(wasmSession, modelBytes.byteLength, "wasm-simd");
   }
 
   get backendUsed(): ExecutionTier {
@@ -141,10 +114,7 @@ export class KokoroOnnxEngine {
     const phonemeCount = Math.max(1, tokenIds.length - 2);
     const styleRow = extractVoiceStyleF32(voicePackF32, phonemeCount);
 
-    const bigIds = new BigInt64Array(tokenIds.length);
-    for (let i = 0; i < tokenIds.length; i++) {
-      bigIds[i] = BigInt(tokenIds[i]);
-    }
+    const bigIds = BigInt64Array.from(tokenIds, BigInt);
 
     const inputIdsTensor = new ort.Tensor("int64", bigIds, [1, tokenIds.length]);
     const styleTensor = new ort.Tensor("float32", styleRow.slice(), [1, VOICE_ROW_FLOATS]);
@@ -161,14 +131,17 @@ export class KokoroOnnxEngine {
       if (!outTensor) {
         throw new Error("Kokoro ONNX inference returned no waveform tensor");
       }
-      const rawData = outTensor.data as Float32Array;
+      if (!(outTensor.data instanceof Float32Array)) {
+        throw new Error(`Kokoro ONNX inference returned unexpected tensor type (${outTensor.type})`);
+      }
+      const rawData = outTensor.data;
       const pcm = new Float32Array(rawData.length);
       let finiteCount = 0;
       let peak = 0;
       for (let i = 0; i < rawData.length; i++) {
         const v = rawData[i];
         if (Number.isFinite(v)) {
-          const clamped = v > 1 ? 1 : v < -1 ? -1 : v;
+          const clamped = Math.max(-1, Math.min(1, v));
           pcm[i] = clamped;
           const a = Math.abs(clamped);
           if (a > peak) peak = a;

@@ -4,7 +4,11 @@ import { AudioStreamController } from "./audio/controller";
 import { MobileDock } from "./components/MobileDock";
 import { ReadingCanvas, type CanvasMode } from "./components/ReadingCanvas";
 import { StickyActionCard, type EngineTelemetry } from "./components/StickyActionCard";
-import { DEFAULT_HF_MODEL_BASE_URL } from "./engine/kokoro-onnx";
+import {
+  DEFAULT_HF_MODEL_BASE_URL,
+  WEBGPU_FP32_MODEL_SPEC,
+  selectModelSpec,
+} from "./engine/model-spec";
 import type { DeviceCapabilityProfile } from "./engine/probe";
 import { STARTER_PASSAGES, voicesForLanguage } from "./engine/voices";
 import type { WorkerInboundMessage, WorkerOutboundMessage } from "./engine/worker";
@@ -27,7 +31,6 @@ export function App() {
   const [mode, setMode] = useState<CanvasMode>("edit");
 
   const [profile, setProfile] = useState<DeviceCapabilityProfile | null>(null);
-  const [modelApproxMb, setModelApproxMb] = useState<number>(326);
   const [opfsPersistent, setOpfsPersistent] = useState<boolean>(true);
   const [opfsReason, setOpfsReason] = useState<string | null>(null);
 
@@ -66,6 +69,15 @@ export function App() {
   const prevLanguageRef = useRef<PrimaryLanguage>("en");
   const prevVoiceRef = useRef<string>("af_heart");
   const pendingSpeakAfterLoadRef = useRef<boolean>(false);
+  const latestLanguageRef = useRef<PrimaryLanguage>(language);
+  const latestVoiceIdRef = useRef<string>(voiceId);
+  const latestTextRef = useRef<string>(text);
+  const latestSpeedRef = useRef<number>(speed);
+
+  latestLanguageRef.current = language;
+  latestVoiceIdRef.current = voiceId;
+  latestTextRef.current = text;
+  latestSpeedRef.current = speed;
 
   const wordCount = useMemo(() => countWords(text, language), [text, language]);
   const estimatedSeconds = useMemo(
@@ -77,6 +89,7 @@ export function App() {
     [clauses, activeClauseId]
   );
   const canSpeak = wordCount > 0 && wordCount <= MAX_WORD_LIMIT;
+  const modelApproxMb = (profile ? selectModelSpec(profile) : WEBGPU_FP32_MODEL_SPEC).approxMb;
 
   const postToWorker = useCallback((msg: WorkerInboundMessage) => {
     workerRef.current?.postMessage(msg);
@@ -116,7 +129,6 @@ export function App() {
       switch (msg.type) {
         case "ready-probe": {
           setProfile(msg.profile);
-          setModelApproxMb(msg.modelApproxMb);
           setOpfsPersistent(msg.opfsPersistent);
           setOpfsReason(msg.opfsReason);
           setTelemetry((t) => ({ ...t, backendUsed: msg.profile.tier }));
@@ -124,10 +136,12 @@ export function App() {
           if (msg.modelCachedInOpfs && !isLoadingRef.current) {
             isLoadingRef.current = true;
             setIsLoadingEngine(true);
+            setLoadProgress({ phase: "Loading cached voice engine", percent: 5 });
             worker.postMessage({
               type: "load-engine",
-              language: "en",
-              voiceId: "af_heart",
+              language: latestLanguageRef.current,
+              voiceId: latestVoiceIdRef.current,
+              modelBaseUrl: MODEL_BASE_URL,
             } satisfies WorkerInboundMessage);
           }
           break;
@@ -147,11 +161,13 @@ export function App() {
           setEngineLoaded(true);
           prevLanguageRef.current = msg.language;
           prevVoiceRef.current = msg.voiceId;
-          setTelemetry((t) => ({ ...t, gpuMemoryMb: msg.gpuMemoryMb, backendUsed: msg.backendUsed }));
-          if (msg.backendUsed === "wasm-simd") {
-            setProfile((p) =>
-              p ? { ...p, tier: "wasm-simd", adapterName: "WASM SIMD CPU", footerLabel: "Local CPU fallback" } : p
-            );
+          setTelemetry((t) =>
+            t.gpuMemoryMb === msg.gpuMemoryMb && t.backendUsed === msg.backendUsed
+              ? t
+              : { ...t, gpuMemoryMb: msg.gpuMemoryMb, backendUsed: msg.backendUsed }
+          );
+          if (msg.profile) {
+            setProfile(msg.profile);
           }
           setLiveStatusAnnouncement("Voice engine ready.");
           if (pendingSpeakAfterLoadRef.current) {
@@ -164,10 +180,10 @@ export function App() {
             void audio.resume();
             worker.postMessage({
               type: "speak",
-              text,
+              text: latestTextRef.current,
               language: msg.language,
               voiceId: msg.voiceId,
-              speed,
+              speed: latestSpeedRef.current,
             } satisfies WorkerInboundMessage);
           }
           break;
@@ -192,6 +208,7 @@ export function App() {
           break;
         case "clauses-ready":
           synthesisCompleteRef.current = false;
+          setHasSpokenCurrentText(true);
           setClauses(msg.clauses);
           setCachedClauseIndices([]);
           if (msg.clauses.length > 0) {
@@ -295,11 +312,12 @@ export function App() {
     setLoadError(null);
     setIsLoadingEngine(true);
     setLoadProgress({ phase: "Starting local engine", percent: 2 });
-    postToWorker({ type: "load-engine", language, voiceId });
+    postToWorker({ type: "load-engine", language, voiceId, modelBaseUrl: MODEL_BASE_URL });
   }, [language, voiceId, postToWorker]);
 
   const handleCancelLoad = useCallback(() => {
     isLoadingRef.current = false;
+    pendingSpeakAfterLoadRef.current = false;
     postToWorker({ type: "cancel-load" });
     setIsLoadingEngine(false);
     setLoadProgress(null);
@@ -479,7 +497,6 @@ export function App() {
     setExportError(null);
     setIsExporting(true);
     if (!hasSpokenCurrentText) {
-      setHasSpokenCurrentText(true);
       postToWorker({ type: "export-wav", text, language, voiceId, speed });
     } else {
       postToWorker({ type: "export-wav" });

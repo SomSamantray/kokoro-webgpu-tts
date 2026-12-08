@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import {
   AlertCircle,
   ChevronDown,
@@ -84,7 +84,8 @@ const SPEED_OPTIONS = [0.75, 1.0, 1.25, 1.5] as const;
 
 export function StickyActionCard(props: ActionCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const voices = voicesForLanguage(props.language);
+  const voiceSelectId = useId();
+  const voices = useMemo(() => voicesForLanguage(props.language), [props.language]);
   const playedRatio = computePlayedPercent(props.activeClauseIndex, props.totalClauses);
   const cachedRanges = useMemo(
     () => mergeContiguousRanges(props.cachedClauseIndices),
@@ -92,7 +93,8 @@ export function StickyActionCard(props: ActionCardProps) {
   );
 
   const renderPrimaryAction = () => {
-    if (props.isLoadingEngine && props.loadProgress) {
+    if (props.isLoadingEngine) {
+      const progress = props.loadProgress ?? { phase: "Loading local voice engine", percent: 5 };
       return (
         <div
           data-testid="load-progress"
@@ -101,16 +103,16 @@ export function StickyActionCard(props: ActionCardProps) {
           <div className="mb-2 flex items-center justify-between text-xs">
             <span className="inline-flex items-center gap-1.5 font-medium text-[#222222]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C]" aria-hidden="true" />
-              {props.loadProgress.phase}
+              {progress.phase}
             </span>
             <span className="font-semibold text-[#222222] tabular-nums">
-              {props.loadProgress.percent}%
+              {progress.percent}%
             </span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
             <div
               className="h-full rounded-full bg-[#FF385C] transition-all duration-200"
-              style={{ width: `${props.loadProgress.percent}%` }}
+              style={{ width: `${progress.percent}%` }}
             />
           </div>
           <div className="mt-3 flex justify-end">
@@ -216,13 +218,13 @@ export function StickyActionCard(props: ActionCardProps) {
 
         <div className="p-3.5">
           <label
-            htmlFor="kokoro-voice-select"
+            htmlFor={voiceSelectId}
             className="mb-1.5 block text-[10px] font-bold tracking-wider text-[#717171] uppercase"
           >
             Voice
           </label>
           <select
-            id="kokoro-voice-select"
+            id={voiceSelectId}
             data-testid="voice-select"
             value={props.voiceId}
             onChange={(e) => props.onVoiceChange(e.target.value)}

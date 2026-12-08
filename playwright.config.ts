@@ -23,7 +23,10 @@ export default defineConfig({
         ...devices["Desktop Chrome"],
         channel: "chrome",
         launchOptions: {
-          args: ["--enable-unsafe-webgpu", "--use-gl=angle", "--use-angle=metal"],
+          args: [
+            "--enable-unsafe-webgpu",
+            ...(process.platform === "darwin" ? ["--use-gl=angle", "--use-angle=metal"] : []),
+          ],
         },
       },
     },
