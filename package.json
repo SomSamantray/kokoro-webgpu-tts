@@ -1,0 +1,33 @@
+{
+  "name": "kokoro-webgpu-tts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "asc wasm/kokoro_simd.ts --target release --enable simd --optimize --exportRuntime --outFile public/wasm/kokoro_simd.wasm --textFile public/wasm/kokoro_simd.wat",
+    "dev": "vite",
+    "build": "pnpm run build:wasm && tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "@webgpu/types": "^0.1.60",
+    "assemblyscript": "^0.28.2",
+    "tailwindcss": "^4.1.7",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4"
+  }
+}
