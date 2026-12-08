@@ -4,16 +4,17 @@ import type { LanguageCode, PrimaryLanguage } from "../g2p/vocab";
 import { OpfsWorkspace } from "../storage/opfs";
 import { assembleWavBlob, float32ToInt16Pcm } from "../storage/wav";
 import {
-  createSyntheticKokoBundle,
-  parseKokoBinary,
-  type ParsedKokoBundle,
-  type RemoteAssetManifest,
-} from "./format";
+  DEFAULT_HF_MODEL_BASE_URL,
+  KOKORO_SAMPLE_RATE,
+  KokoroOnnxEngine,
+  MIN_VOICE_BYTES,
+  WASM_Q8_MODEL_SPEC,
+  selectModelSpec,
+  type KokoroModelSpec,
+} from "./kokoro-onnx";
 import { probeDeviceCapabilities, type DeviceCapabilityProfile, type ExecutionTier } from "./probe";
 import { ClausePriorityScheduler } from "./scheduler";
 import { getVoiceById } from "./voices";
-import { WasmSimdCore } from "./wasm-runtime";
-import { KokoroHybridEngine } from "./webgpu/runner";
 
 export type WorkerInboundMessage =
   | { type: "init"; modelBaseUrl: string; audioPort?: MessagePort }
@@ -36,9 +37,16 @@ export type WorkerOutboundMessage =
       opfsPersistent: boolean;
       opfsReason: string | null;
       modelCachedInOpfs: boolean;
+      modelApproxMb: number;
     }
   | { type: "load-progress"; phase: string; percent: number }
-  | { type: "engine-loaded"; language: PrimaryLanguage; voiceId: string; gpuMemoryMb: number }
+  | {
+      type: "engine-loaded";
+      language: PrimaryLanguage;
+      voiceId: string;
+      gpuMemoryMb: number;
+      backendUsed: ExecutionTier;
+    }
   | { type: "load-error"; message: string; duringLanguageSwitch?: PrimaryLanguage }
   | { type: "synthesis-error"; message: string }
   | { type: "opfs-degraded"; reason: string }
@@ -62,14 +70,12 @@ const ctx: DedicatedWorkerGlobalScope = self as unknown as DedicatedWorkerGlobal
 const opfs = new OpfsWorkspace();
 const g2p = new BrowserG2PManager(opfs);
 
-let modelBaseUrl = "/models";
+let modelBaseUrl = DEFAULT_HF_MODEL_BASE_URL;
 let profile: DeviceCapabilityProfile | null = null;
-let gpuDevice: GPUDevice | null = null;
-let wasmCore: WasmSimdCore | null = null;
-let engine: KokoroHybridEngine | null = null;
-let activeVoicePack: Uint16Array | null = null;
+let selectedSpec: KokoroModelSpec = WASM_Q8_MODEL_SPEC;
+let engine: KokoroOnnxEngine | null = null;
+let activeVoicePack: Float32Array | null = null;
 let loadedVoiceId: string | null = null;
-let cachedRemoteManifest: RemoteAssetManifest | null | undefined = undefined;
 let activeLanguage: PrimaryLanguage = "en";
 let activeVoiceId = "af_heart";
 let activeSpeed = 1.0;
@@ -110,46 +116,24 @@ function reportOpfsDegradedIfNeeded(): void {
     opfsDegradedReported = true;
     post({
       type: "opfs-degraded",
-      reason: opfs.unavailableReason ?? "Browser storage became unavailable; live streaming continues without full-file download.",
+      reason:
+        opfs.unavailableReason ??
+        "Browser storage became unavailable; live streaming continues without full-file download.",
     });
   }
 }
 
-async function fetchOptionalManifest(baseUrl: string, signal?: AbortSignal): Promise<RemoteAssetManifest | null> {
-  if (cachedRemoteManifest !== undefined && !signal?.aborted) {
-    return cachedRemoteManifest;
+function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
   }
-  try {
-    const res = await fetch(`${baseUrl}/manifest.json`, { signal });
-    if (!res.ok) {
-      if (res.status === 404) cachedRemoteManifest = null;
-      return null;
-    }
-    const ct = res.headers.get("content-type") ?? "";
-    if (!ct.includes("json")) {
-      cachedRemoteManifest = null;
-      return null;
-    }
-    const data = (await res.json()) as RemoteAssetManifest;
-    const valid = data && typeof data === "object" && "model" in data ? data : null;
-    cachedRemoteManifest = valid;
-    return valid;
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    return null;
-  }
-}
-
-async function verifySha256IfPresent(bytes: Uint8Array, expectedHex?: string): Promise<void> {
-  if (!expectedHex || typeof crypto === "undefined" || !crypto.subtle) return;
-  const copy = toOwnedArrayBuffer(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy);
-  const actualHex = Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  if (actualHex !== expectedHex.toLowerCase()) {
-    throw new Error(`Integrity mismatch: expected sha256 ${expectedHex.slice(0, 12)}, got ${actualHex.slice(0, 12)}`);
-  }
+  const out = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(out).set(bytes);
+  return out;
 }
 
 async function stopActiveSynthesisLoop(): Promise<void> {
@@ -182,40 +166,8 @@ function scheduleSynthesisLoop(genId: number): void {
   activeLoopPromise = next;
 }
 
-function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  if (
-    bytes.buffer instanceof ArrayBuffer &&
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength
-  ) {
-    return bytes.buffer;
-  }
-  const out = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(out).set(bytes);
-  return out;
-}
-
-function attachDeviceLostHandler(device: GPUDevice | null): void {
-  if (!device || !device.lost) return;
-  void device.lost.then(() => {
-    if (gpuDevice === device) {
-      gpuDevice = null;
-    }
-    engine?.disableGpuFallback();
-    if (profile && profile.tier !== "wasm-simd") {
-      profile = {
-        ...profile,
-        tier: "wasm-simd",
-        adapterName: "WASM SIMD CPU",
-        hasShaderF16: false,
-        footerLabel: "Local CPU fallback",
-      };
-    }
-  });
-}
-
 async function handleInit(baseUrl: string, port?: MessagePort): Promise<void> {
-  modelBaseUrl = baseUrl.replace(/\/+$/, "");
+  modelBaseUrl = (baseUrl || DEFAULT_HF_MODEL_BASE_URL).replace(/\/+$/, "");
   if (port) {
     audioPort = port;
   }
@@ -228,18 +180,25 @@ async function handleInit(baseUrl: string, port?: MessagePort): Promise<void> {
   initPromise = (async () => {
     const [, probed] = await Promise.all([opfs.init(), probeDeviceCapabilities()]);
     profile = probed.profile;
-    gpuDevice = probed.device;
-    attachDeviceLostHandler(gpuDevice);
+    // Release the probe device immediately so ONNX Runtime Web owns its WebGPU device cleanly
+    probed.device?.destroy?.();
+    selectedSpec = selectModelSpec(profile);
     scheduler = new ClausePriorityScheduler(profile.tier, profile.lookaheadClauses);
 
-    const modelCachedInOpfs = await opfs.hasCacheEntry("kokoro_model_v1.koko");
+    const [primaryCached, fallbackCached] = await Promise.all([
+      opfs.hasCacheEntry(selectedSpec.opfsKey),
+      selectedSpec.opfsKey !== WASM_Q8_MODEL_SPEC.opfsKey
+        ? opfs.hasCacheEntry(WASM_Q8_MODEL_SPEC.opfsKey)
+        : Promise.resolve(false),
+    ]);
 
     post({
       type: "ready-probe",
       profile,
       opfsPersistent: opfs.isPersistent,
       opfsReason: opfs.unavailableReason,
-      modelCachedInOpfs,
+      modelCachedInOpfs: primaryCached || fallbackCached,
+      modelApproxMb: selectedSpec.approxMb,
     });
   })();
 
@@ -248,15 +207,20 @@ async function handleInit(baseUrl: string, port?: MessagePort): Promise<void> {
 
 async function fetchWithProgress(
   url: string,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   phase: string,
   fallbackTotal: number,
   loadGen?: number
 ): Promise<Uint8Array> {
   const res = await fetch(url, { signal });
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status} fetching ${url}`);
+    throw new Error(`HTTP ${res.status} downloading ${url}`);
   }
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("text/html")) {
+    throw new Error(`Unexpected HTML response instead of model binary at ${url}`);
+  }
+
   const total = Number(res.headers.get("content-length")) || fallbackTotal;
   const emitProgress = (pct: number) => {
     if (loadGen !== undefined && loadGen !== currentLoadGeneration) return;
@@ -295,125 +259,99 @@ async function fetchWithProgress(
   return out;
 }
 
-async function ensureVoicePackLoaded(
-  voiceId: string,
-  signal?: AbortSignal,
-  remoteManifest?: RemoteAssetManifest | null
-): Promise<Uint16Array> {
+async function ensureVoicePackLoaded(voiceId: string, signal?: AbortSignal): Promise<Float32Array> {
   if (activeVoicePack && loadedVoiceId === voiceId) {
     return activeVoicePack;
   }
 
-  const cachedVoice = await opfs.get(`voice_${voiceId}.bin`);
-  if (cachedVoice && cachedVoice.byteLength >= 2 && cachedVoice.byteLength % 2 === 0) {
-    activeVoicePack = new Uint16Array(toOwnedArrayBuffer(cachedVoice));
+  const cacheKey = `voice_f32_${voiceId}.bin`;
+  const cached = await opfs.get(cacheKey);
+  if (cached && cached.byteLength >= MIN_VOICE_BYTES && cached.byteLength % 4 === 0) {
+    activeVoicePack = new Float32Array(toOwnedArrayBuffer(cached));
     loadedVoiceId = voiceId;
     return activeVoicePack;
   }
 
-  const manifest = remoteManifest !== undefined ? remoteManifest : await fetchOptionalManifest(modelBaseUrl, signal);
-  const voiceEntry = manifest?.voices?.[voiceId] ?? (manifest?.voices ? Object.values(manifest.voices)[0] : undefined);
-
-  if (voiceEntry) {
-    const vRes = await fetch(`${modelBaseUrl}/${voiceEntry.path}`, { signal });
-    if (!vRes.ok) throw new Error(`Failed to fetch voice pack (${vRes.status})`);
-    const vBytes = new Uint8Array(await vRes.arrayBuffer());
-    await verifySha256IfPresent(vBytes, voiceEntry.sha256);
-    await opfs.set(`voice_${voiceId}.bin`, vBytes);
-    activeVoicePack = new Uint16Array(toOwnedArrayBuffer(vBytes));
-    loadedVoiceId = voiceId;
-    return activeVoicePack;
+  const voiceUrl = `${modelBaseUrl}/voices/${voiceId}.bin`;
+  const res = await fetch(voiceUrl, { signal });
+  if (!res.ok) {
+    throw new Error(`Failed to download voice "${voiceId}" (HTTP ${res.status})`);
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes.byteLength < MIN_VOICE_BYTES || bytes.byteLength % 4 !== 0) {
+    throw new Error(`Invalid voice pack "${voiceId}" (${bytes.byteLength} bytes)`);
   }
 
-  const synthVoice = createSyntheticKokoBundle().voicePackF16;
-  await opfs.set(`voice_${voiceId}.bin`, new Uint8Array(synthVoice.buffer));
-  activeVoicePack = synthVoice;
+  await opfs.set(cacheKey, bytes);
+  reportOpfsDegradedIfNeeded();
+  activeVoicePack = new Float32Array(toOwnedArrayBuffer(bytes));
   loadedVoiceId = voiceId;
   return activeVoicePack;
 }
 
-async function rehydrateG2pPack(
-  language: PrimaryLanguage,
-  remoteManifest: RemoteAssetManifest | null
-): Promise<void> {
-  if (language === "hi") return;
-  const g2pEntry = remoteManifest?.g2p?.[language];
-  const url = g2pEntry ? `${modelBaseUrl}/${g2pEntry.path}` : null;
-  if (url) {
-    await g2p.loadLanguagePack(language, url);
-    return;
-  }
-  const cachedKey = `g2p_${language}_v1`;
-  if (await opfs.hasCacheEntry(cachedKey)) {
-    await g2p.loadLanguagePack(language, `opfs://${cachedKey}`, async () => {
-      throw new Error("Cached G2P pack missing");
-    });
-  }
-}
-
-async function loadWeightsAndVoice(
-  language: PrimaryLanguage,
-  voiceId: string,
+async function loadModelBytesForSpec(
+  spec: KokoroModelSpec,
   signal: AbortSignal,
-  loadGen: number,
-  cachedModel: Uint8Array | null
-): Promise<{ bundle: ParsedKokoBundle; voicePack: Uint16Array }> {
-  let bundle: ParsedKokoBundle | null = null;
-  if (cachedModel) {
-    try {
-      post({ type: "load-progress", phase: "Loading cached weights from OPFS", percent: 80 });
-      bundle = parseKokoBinary(toOwnedArrayBuffer(cachedModel));
-    } catch {
-      await opfs.deleteCacheEntry("kokoro_model_v1.koko");
-      bundle = null;
+  loadGen: number
+): Promise<{ bytes: Uint8Array; fromCache: boolean }> {
+  const cached = await opfs.get(spec.opfsKey);
+  if (cached && cached.byteLength > 10_000_000) {
+    if (loadGen === currentLoadGeneration) {
+      post({ type: "load-progress", phase: "Loading cached Kokoro-82M from browser storage", percent: 80 });
     }
+    return { bytes: cached, fromCache: true };
   }
 
-  if (bundle) {
-    const remoteManifest = await fetchOptionalManifest(modelBaseUrl, signal);
-    const [voicePack] = await Promise.all([
-      ensureVoicePackLoaded(voiceId, signal, remoteManifest),
-      rehydrateG2pPack(language, remoteManifest),
-    ]);
-    return { bundle, voicePack };
-  }
-
-  const remoteManifest = await fetchOptionalManifest(modelBaseUrl, signal);
-  if (remoteManifest && remoteManifest.model) {
-    const modelBytes = await fetchWithProgress(
-      `${modelBaseUrl}/${remoteManifest.model.path}`,
-      signal,
-      "Downloading Kokoro-82M weights",
-      remoteManifest.model.bytes,
-      loadGen
-    );
-    await verifySha256IfPresent(modelBytes, remoteManifest.model.sha256);
-
-    const [voicePack] = await Promise.all([
-      ensureVoicePackLoaded(voiceId, signal, remoteManifest),
-      rehydrateG2pPack(language, remoteManifest),
-      opfs.set("kokoro_model_v1.koko", modelBytes),
-    ]);
-    return {
-      bundle: parseKokoBinary(toOwnedArrayBuffer(modelBytes)),
-      voicePack,
-    };
+  const bytes = await fetchWithProgress(
+    `${modelBaseUrl}/${spec.modelPath}`,
+    signal,
+    `Downloading Kokoro-82M (~${spec.approxMb} MB)`,
+    spec.approxMb * 1024 * 1024,
+    loadGen
+  );
+  if (signal.aborted || loadGen !== currentLoadGeneration) {
+    return { bytes, fromCache: false };
   }
 
   if (loadGen === currentLoadGeneration) {
-    post({ type: "load-progress", phase: "Preparing local Kokoro engine", percent: 55 });
+    post({ type: "load-progress", phase: "Caching model locally in browser storage", percent: 90 });
   }
-  const synth = createSyntheticKokoBundle();
-  await Promise.all([
-    opfs.set("kokoro_model_v1.koko", new Uint8Array(synth.bundleBuffer)),
-    opfs.set(`voice_${voiceId}.bin`, new Uint8Array(synth.voicePackF16.buffer)),
-  ]);
-  activeVoicePack = synth.voicePackF16;
-  loadedVoiceId = voiceId;
-  return {
-    bundle: parseKokoBinary(synth.bundleBuffer),
-    voicePack: synth.voicePackF16,
-  };
+  await opfs.set(spec.opfsKey, bytes);
+  reportOpfsDegradedIfNeeded();
+  return { bytes, fromCache: false };
+}
+
+async function createSessionWithFallback(
+  spec: KokoroModelSpec,
+  signal: AbortSignal,
+  loadGen: number
+): Promise<KokoroOnnxEngine> {
+  const { bytes, fromCache } = await loadModelBytesForSpec(spec, signal, loadGen);
+  if (signal.aborted || loadGen !== currentLoadGeneration) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+
+  post({
+    type: "load-progress",
+    phase: spec.executionProviders.includes("webgpu")
+      ? "Compiling Kokoro-82M on WebGPU"
+      : "Initializing Kokoro-82M on WASM SIMD",
+    percent: 94,
+  });
+
+  try {
+    return await KokoroOnnxEngine.create(bytes, profile!, spec.executionProviders);
+  } catch (err) {
+    if (fromCache) {
+      await opfs.deleteCacheEntry(spec.opfsKey);
+    }
+    if (spec.opfsKey !== WASM_Q8_MODEL_SPEC.opfsKey && !signal.aborted) {
+      console.warn("[KokoroWorker] Primary WebGPU model failed; retrying with Q8 WASM SIMD model:", err);
+      const q8 = await loadModelBytesForSpec(WASM_Q8_MODEL_SPEC, signal, loadGen);
+      return await KokoroOnnxEngine.create(q8.bytes, profile!, WASM_Q8_MODEL_SPEC.executionProviders);
+    }
+    throw err;
+  }
 }
 
 async function handleLoadEngine(language: PrimaryLanguage, voiceId: string, loadGen: number): Promise<void> {
@@ -427,43 +365,43 @@ async function handleLoadEngine(language: PrimaryLanguage, voiceId: string, load
   const signal = controller.signal;
 
   try {
-    post({ type: "load-progress", phase: "Initializing WASM SIMD core", percent: 5 });
-    const [loadedWasm, cachedModel] = await Promise.all([
-      wasmCore ? Promise.resolve(wasmCore) : WasmSimdCore.loadFromUrl("/wasm/kokoro_simd.wasm"),
-      opfs.get("kokoro_model_v1.koko"),
+    post({ type: "load-progress", phase: "Preparing Kokoro-82M voice engine", percent: 2 });
+
+    const [created, voicePack] = await Promise.all([
+      createSessionWithFallback(selectedSpec, signal, loadGen),
+      ensureVoicePackLoaded(voiceId, signal),
     ]);
-    wasmCore = loadedWasm;
-    if (signal.aborted || loadGen !== currentLoadGeneration) return;
 
-    const { bundle, voicePack } = await loadWeightsAndVoice(
-      language,
-      voiceId,
-      signal,
-      loadGen,
-      cachedModel
-    );
-    if (signal.aborted || loadGen !== currentLoadGeneration) return;
-
-    post({ type: "load-progress", phase: "Compiling GPU shaders", percent: 94 });
-    const created = await KokoroHybridEngine.create(bundle, profile!, wasmCore, gpuDevice);
     if (signal.aborted || loadGen !== currentLoadGeneration) {
-      created.destroy();
+      await created.destroy();
       return;
     }
 
-    engine?.destroy();
+    await engine?.destroy();
     engine = created;
     activeVoicePack = voicePack;
     loadedVoiceId = voiceId;
     activeLanguage = language;
     activeVoiceId = voiceId;
 
+    if (created.backendUsed === "wasm-simd" && profile && profile.tier !== "wasm-simd") {
+      profile = {
+        ...profile,
+        tier: "wasm-simd",
+        adapterName: "WASM SIMD CPU",
+        hasShaderF16: false,
+        footerLabel: "Local CPU fallback",
+      };
+      scheduler = new ClausePriorityScheduler("wasm-simd", profile.lookaheadClauses);
+    }
+
     post({ type: "load-progress", phase: "Ready", percent: 100 });
     post({
       type: "engine-loaded",
       language,
       voiceId,
-      gpuMemoryMb: engine.estimatedGpuMemoryMb,
+      gpuMemoryMb: engine.estimatedMemoryMb,
+      backendUsed: engine.backendUsed,
     });
   } catch (err) {
     if (loadGen !== currentLoadGeneration) return;
@@ -494,11 +432,7 @@ async function handleSwitchLanguage(
   const signal = controller.signal;
 
   try {
-    const manifest = await fetchOptionalManifest(modelBaseUrl, signal);
-    await Promise.all([
-      rehydrateG2pPack(language, manifest),
-      ensureVoicePackLoaded(voiceId, signal, manifest),
-    ]);
+    await ensureVoicePackLoaded(voiceId, signal);
     if (signal.aborted || switchGen !== currentSwitchGeneration) return;
 
     activeLanguage = language;
@@ -507,7 +441,8 @@ async function handleSwitchLanguage(
       type: "engine-loaded",
       language,
       voiceId,
-      gpuMemoryMb: engine?.estimatedGpuMemoryMb ?? 0,
+      gpuMemoryMb: engine?.estimatedMemoryMb ?? 0,
+      backendUsed: engine?.backendUsed ?? profile?.tier ?? "wasm-simd",
     });
   } catch (err) {
     if (signal.aborted || switchGen !== currentSwitchGeneration) return;
@@ -582,7 +517,7 @@ async function runSynthesisLoop(genId: number): Promise<void> {
       clauseId: clause.clauseId,
       ttfaMs,
       rtf,
-      gpuMemoryMb: engine.estimatedGpuMemoryMb,
+      gpuMemoryMb: engine.estimatedMemoryMb,
       bufferingCpu: needsPrebuffer,
       backendUsed: result.backendUsed,
     });
@@ -611,7 +546,7 @@ async function handleExportWav(msg: {
 
   const wasPlaying = !isPaused;
   try {
-    // Pause streaming loop cleanly before backfilling on the shared static GPU arena
+    // Pause streaming loop cleanly before backfilling on the shared ONNX session
     isPaused = true;
     await stopActiveSynthesisLoop();
 
@@ -656,7 +591,7 @@ async function handleExportWav(msg: {
 
     const orderedIds = currentClauses.map((c) => c.clauseId);
     const { parts, totalBytes } = await opfs.getOrderedClauseParts(orderedIds);
-    const blob = assembleWavBlob(parts, totalBytes, 24000);
+    const blob = assembleWavBlob(parts, totalBytes, KOKORO_SAMPLE_RATE);
     const blobUrl = URL.createObjectURL(blob);
     const filename = `kokoro-${activeLanguage}-${activeVoiceId}.wav`;
     post({ type: "export-ready", blobUrl, filename });

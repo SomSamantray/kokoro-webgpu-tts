@@ -52,6 +52,7 @@ export interface ActionCardProps {
   voiceId: string;
   speed: number;
   profile: DeviceCapabilityProfile | null;
+  modelApproxMb: number;
   opfsPersistent: boolean;
   opfsReason: string | null;
   engineLoaded: boolean;
@@ -136,7 +137,7 @@ export function StickyActionCard(props: ActionCardProps) {
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#E31C5F] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#222222] focus-visible:ring-offset-2"
           >
             <Sparkles className="h-4 w-4" aria-hidden="true" />
-            Load local voice engine (~110 MB)
+            Load local voice engine (~{props.modelApproxMb} MB)
           </button>
           <p className="text-center text-[11px] text-[#717171]">
             One-time download &middot; Cached in your browser for instant replay

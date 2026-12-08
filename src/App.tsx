@@ -4,6 +4,7 @@ import { AudioStreamController } from "./audio/controller";
 import { MobileDock } from "./components/MobileDock";
 import { ReadingCanvas, type CanvasMode } from "./components/ReadingCanvas";
 import { StickyActionCard, type EngineTelemetry } from "./components/StickyActionCard";
+import { DEFAULT_HF_MODEL_BASE_URL } from "./engine/kokoro-onnx";
 import type { DeviceCapabilityProfile } from "./engine/probe";
 import { STARTER_PASSAGES, voicesForLanguage } from "./engine/voices";
 import type { WorkerInboundMessage, WorkerOutboundMessage } from "./engine/worker";
@@ -16,7 +17,7 @@ import {
 import type { PrimaryLanguage } from "./g2p/vocab";
 
 const MODEL_BASE_URL =
-  (import.meta.env.VITE_MODEL_BASE_URL as string | undefined) ?? "/models";
+  (import.meta.env.VITE_MODEL_BASE_URL as string | undefined) || DEFAULT_HF_MODEL_BASE_URL;
 
 export function App() {
   const [language, setLanguage] = useState<PrimaryLanguage>("en");
@@ -26,6 +27,7 @@ export function App() {
   const [mode, setMode] = useState<CanvasMode>("edit");
 
   const [profile, setProfile] = useState<DeviceCapabilityProfile | null>(null);
+  const [modelApproxMb, setModelApproxMb] = useState<number>(326);
   const [opfsPersistent, setOpfsPersistent] = useState<boolean>(true);
   const [opfsReason, setOpfsReason] = useState<string | null>(null);
 
@@ -114,6 +116,7 @@ export function App() {
       switch (msg.type) {
         case "ready-probe": {
           setProfile(msg.profile);
+          setModelApproxMb(msg.modelApproxMb);
           setOpfsPersistent(msg.opfsPersistent);
           setOpfsReason(msg.opfsReason);
           setTelemetry((t) => ({ ...t, backendUsed: msg.profile.tier }));
@@ -144,7 +147,12 @@ export function App() {
           setEngineLoaded(true);
           prevLanguageRef.current = msg.language;
           prevVoiceRef.current = msg.voiceId;
-          setTelemetry((t) => ({ ...t, gpuMemoryMb: msg.gpuMemoryMb }));
+          setTelemetry((t) => ({ ...t, gpuMemoryMb: msg.gpuMemoryMb, backendUsed: msg.backendUsed }));
+          if (msg.backendUsed === "wasm-simd") {
+            setProfile((p) =>
+              p ? { ...p, tier: "wasm-simd", adapterName: "WASM SIMD CPU", footerLabel: "Local CPU fallback" } : p
+            );
+          }
           setLiveStatusAnnouncement("Voice engine ready.");
           if (pendingSpeakAfterLoadRef.current) {
             pendingSpeakAfterLoadRef.current = false;
@@ -483,6 +491,7 @@ export function App() {
     voiceId,
     speed,
     profile,
+    modelApproxMb,
     opfsPersistent,
     opfsReason,
     engineLoaded,

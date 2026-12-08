@@ -495,6 +495,23 @@ const BUILTIN_EN_LEXICON: Record<string, string> = {
   you: "jˈu",
   your: "jˈɔɹ",
   zero: "zˈɪɹO",
+  // Additional high-frequency & starter-passage entries
+  adjust: "əʤˈʌst",
+  anytime: "ˈɛnitˌIm",
+  background: "bˈækɡɹˌWnd",
+  center: "sˈɛntɚ",
+  clause: "klˈɔz",
+  disappears: "dˌɪsəpˈɪɹz",
+  engineering: "ˌɛnʤənˈɪɹɪŋ",
+  inside: "ˌɪnsˈId",
+  prepare: "pɹɪpˈɛɹ",
+  sections: "sˈɛkʃənz",
+  servers: "sˈɜɹvɚz",
+  stage: "stˈAʤ",
+  straight: "stɹˈAt",
+  study: "stˈʌdi",
+  tracking: "tɹˈækɪŋ",
+  upcoming: "ˌʌpkˈʌmɪŋ",
 };
 
 /**

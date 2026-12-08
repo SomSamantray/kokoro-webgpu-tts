@@ -41,7 +41,7 @@ export function MobileDock(props: ActionCardProps) {
           className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3 text-sm font-semibold text-white"
         >
           <Sparkles className="h-4 w-4" aria-hidden="true" />
-          Load (~110 MB)
+          Load (~{props.modelApproxMb} MB)
         </button>
       );
     }
