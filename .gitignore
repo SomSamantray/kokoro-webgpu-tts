@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.vercel/
+public/models/*.koko
+public/models/voices/*.bin
+public/models/g2p/*.bin
+test-results/
+playwright-report/
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
