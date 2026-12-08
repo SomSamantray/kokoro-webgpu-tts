@@ -97,15 +97,18 @@ export class WasmSimdCore {
   }
 
   static async loadFromBytes(wasmBytes: ArrayBuffer | Uint8Array): Promise<WasmSimdCore> {
-    const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
-    const { instance } = await WebAssembly.instantiate(bytes, {
+    const buffer: ArrayBuffer =
+      wasmBytes instanceof Uint8Array
+        ? (wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength) as ArrayBuffer)
+        : wasmBytes;
+    const result = await WebAssembly.instantiate(buffer, {
       env: {
         abort(msg: number, file: number, line: number, col: number) {
           throw new Error(`WASM SIMD abort at ${file}:${line}:${col} (msg=${msg})`);
         },
       },
     });
-    return new WasmSimdCore(instance.exports as unknown as WasmKokoroExports);
+    return new WasmSimdCore(result.instance.exports as unknown as WasmKokoroExports);
   }
 
   static async loadFromUrl(url = "/wasm/kokoro_simd.wasm"): Promise<WasmSimdCore> {

@@ -17,9 +17,9 @@ interface SyncAccessHandleLike {
   close(): void;
 }
 
-interface OpfsFileHandleWithSync extends FileSystemFileHandle {
+type OpfsFileHandleWithSync = Omit<FileSystemFileHandle, "createSyncAccessHandle"> & {
   createSyncAccessHandle?: () => Promise<SyncAccessHandleLike>;
-}
+};
 
 /**
  * Safari-safe and Chromium-safe OPFS workspace isolating permanent model/voice/G2P

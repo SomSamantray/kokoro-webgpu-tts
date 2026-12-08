@@ -84,6 +84,12 @@ let currentRunGeneration = 0;
 let firstAudioStartTs = 0;
 let sentFirstAudio = false;
 
+function toOwnedArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const out = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(out).set(bytes);
+  return out;
+}
+
 function post(msg: WorkerOutboundMessage): void {
   ctx.postMessage(msg);
 }
@@ -172,8 +178,8 @@ async function handleLoadEngine(language: PrimaryLanguage, voiceId: string): Pro
 
     if (cachedModel && cachedVoice) {
       post({ type: "load-progress", phase: "Loading cached weights from OPFS", percent: 80, loadedBytes: cachedModel.byteLength, totalBytes: cachedModel.byteLength });
-      bundle = parseKokoBinary(cachedModel.buffer.slice(cachedModel.byteOffset, cachedModel.byteOffset + cachedModel.byteLength));
-      voicePack = new Uint16Array(cachedVoice.buffer.slice(cachedVoice.byteOffset, cachedVoice.byteOffset + cachedVoice.byteLength));
+      bundle = parseKokoBinary(toOwnedArrayBuffer(cachedModel));
+      voicePack = new Uint16Array(toOwnedArrayBuffer(cachedVoice));
     } else {
       // Attempt loading versioned remote manifest if hosted; otherwise use bundled miniature Kokoro engine
       let remoteManifest: RemoteAssetManifest | null = null;
@@ -211,8 +217,8 @@ async function handleLoadEngine(language: PrimaryLanguage, voiceId: string): Pro
 
         await opfs.set("kokoro_model_v1.koko", modelBytes);
         await opfs.set(`voice_${voiceId}.bin`, voiceBytes);
-        bundle = parseKokoBinary(modelBytes.buffer.slice(modelBytes.byteOffset, modelBytes.byteOffset + modelBytes.byteLength));
-        voicePack = new Uint16Array(voiceBytes.buffer.slice(voiceBytes.byteOffset, voiceBytes.byteOffset + voiceBytes.byteLength));
+        bundle = parseKokoBinary(toOwnedArrayBuffer(modelBytes));
+        voicePack = new Uint16Array(toOwnedArrayBuffer(voiceBytes));
       } else {
         // Built-in local Kokoro engine bundle (caches cleanly to OPFS so warm reloads verify OPFS path)
         post({ type: "load-progress", phase: "Preparing local Kokoro engine", percent: 55, loadedBytes: 55_000_000, totalBytes: 110_000_000 });
