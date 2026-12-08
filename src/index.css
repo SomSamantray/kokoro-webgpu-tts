@@ -1,0 +1,22 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --surface-canvas: #fafafa;
+    --surface-card: #ffffff;
+    --border-hairline: #ebebeb;
+    --border-input: #dddddd;
+    --ink-primary: #222222;
+    --ink-secondary: #717171;
+    --accent-primary: #ff385c;
+    --accent-primary-hover: #e31c5f;
+    --highlight-clause: #fff1f2;
+  }
+
+  html,
+  body {
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    color: var(--ink-primary);
+    background: var(--surface-canvas);
+  }
+}

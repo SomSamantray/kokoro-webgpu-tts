@@ -1,0 +1,871 @@
+import { BrowserG2PManager } from "../g2p";
+import { splitIntoClauses, type DocumentClause } from "../g2p/segmenter";
+import type { LanguageCode, PrimaryLanguage } from "../g2p/vocab";
+import { OpfsWorkspace } from "../storage/opfs";
+import { assembleWavBlob, float32ToInt16Pcm } from "../storage/wav";
+import {
+  DEFAULT_HF_MODEL_BASE_URL,
+  KOKORO_SAMPLE_RATE,
+  KokoroOnnxEngine,
+  MIN_VOICE_BYTES,
+  WASM_Q8_MODEL_SPEC,
+  selectModelSpec,
+  type KokoroModelSpec,
+} from "./kokoro-onnx";
+import { probeDeviceCapabilities, type DeviceCapabilityProfile, type ExecutionTier } from "./probe";
+import { ClausePriorityScheduler } from "./scheduler";
+import { assertValidVoiceId, getVoiceById } from "./voices";
+
+export type WorkerInboundMessage =
+  | { type: "init"; modelBaseUrl: string; audioPort?: MessagePort }
+  | { type: "load-engine"; language: PrimaryLanguage; voiceId: string; modelBaseUrl?: string }
+  | { type: "cancel-load" }
+  | { type: "switch-language"; language: PrimaryLanguage; voiceId: string }
+  | { type: "speak"; text: string; language: PrimaryLanguage; voiceId: string; speed: number; startParagraph?: number }
+  | { type: "jump-paragraph"; paragraphIndex: number }
+  | { type: "jump-clause"; clauseIndex: number }
+  | { type: "update-voice-speed"; voiceId: string; speed: number }
+  | { type: "pause" }
+  | { type: "resume" }
+  | { type: "stop-for-edit"; invalidateAudio: boolean }
+  | { type: "export-wav"; text?: string; language?: PrimaryLanguage; voiceId?: string; speed?: number };
+
+export type WorkerOutboundMessage =
+  | {
+      type: "ready-probe";
+      profile: DeviceCapabilityProfile;
+      opfsPersistent: boolean;
+      opfsReason: string | null;
+      modelCachedInOpfs: boolean;
+    }
+  | { type: "load-progress"; phase: string; percent: number }
+  | {
+      type: "engine-loaded";
+      language: PrimaryLanguage;
+      voiceId: string;
+      gpuMemoryMb: number;
+      backendUsed: ExecutionTier;
+      profile?: DeviceCapabilityProfile;
+    }
+  | { type: "load-error"; message: string; duringLanguageSwitch?: PrimaryLanguage }
+  | { type: "synthesis-error"; message: string }
+  | { type: "opfs-degraded"; reason: string }
+  | { type: "clauses-ready"; clauses: DocumentClause[] }
+  | {
+      type: "clause-synthesized";
+      clauseId: number;
+      ttfaMs?: number;
+      rtf: number;
+      gpuMemoryMb: number;
+      bufferingCpu: boolean;
+      backendUsed: ExecutionTier;
+    }
+  | { type: "playback-complete" }
+  | { type: "export-progress"; completed: number; total: number }
+  | { type: "export-ready"; blobUrl: string; filename: string }
+  | { type: "export-error"; message: string };
+
+const ctx: DedicatedWorkerGlobalScope = self as unknown as DedicatedWorkerGlobalScope;
+
+const opfs = new OpfsWorkspace();
+const g2p = new BrowserG2PManager(opfs);
+
+const MIN_MODEL_BYTES = 10_000_000;
+
+let modelBaseUrl = DEFAULT_HF_MODEL_BASE_URL;
+let profile: DeviceCapabilityProfile | null = null;
+let selectedSpec: KokoroModelSpec = WASM_Q8_MODEL_SPEC;
+let engine: KokoroOnnxEngine | null = null;
+let activeVoicePack: Float32Array | null = null;
+let loadedVoiceId: string | null = null;
+let activeLanguage: PrimaryLanguage = "en";
+let activeVoiceId = "af_heart";
+let activeSpeed = 1.0;
+let scheduler: ClausePriorityScheduler | null = null;
+let audioPort: MessagePort | null = null;
+let initPromise: Promise<void> | null = null;
+let loadAbort: AbortController | null = null;
+let currentLoadGeneration = 0;
+let switchAbort: AbortController | null = null;
+let currentSwitchGeneration = 0;
+let isPaused = true;
+let isExportingWav = false;
+let userPausedDuringExport = false;
+let resumeRequestedDuringExport = false;
+let pauseResumeResolver: (() => void) | null = null;
+let activeLoopPromise: Promise<void> | null = null;
+let activeLoopGen = -1;
+let currentClauses: DocumentClause[] = [];
+let currentRunGeneration = 0;
+let firstAudioStartTs = 0;
+let sentFirstAudio = false;
+let opfsDegradedReported = false;
+let messageQueue: Promise<void> = Promise.resolve();
+
+function wakePauseWaiter(): void {
+  const resolve = pauseResumeResolver;
+  pauseResumeResolver = null;
+  resolve?.();
+}
+
+function yieldToWorkerMessageQueue(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function post(msg: WorkerOutboundMessage): void {
+  ctx.postMessage(msg);
+}
+
+function reportOpfsDegradedIfNeeded(): void {
+  if (!opfs.isPersistent && !opfsDegradedReported) {
+    opfsDegradedReported = true;
+    post({
+      type: "opfs-degraded",
+      reason:
+        opfs.unavailableReason ??
+        "Browser storage became unavailable; live streaming continues without full-file download.",
+    });
+  }
+}
+
+async function stopActiveSynthesisLoop(): Promise<void> {
+  currentRunGeneration++;
+  wakePauseWaiter();
+  if (activeLoopPromise) {
+    await activeLoopPromise.catch(() => {});
+  }
+}
+
+function scheduleSynthesisLoop(genId: number): void {
+  const prev = activeLoopPromise ?? Promise.resolve();
+  activeLoopGen = genId;
+  const next = prev.catch(() => {}).then(async () => {
+    if (genId !== currentRunGeneration) return;
+    try {
+      await runSynthesisLoop(genId);
+    } catch (err) {
+      audioPort?.postMessage({ type: "flush" });
+      post({
+        type: "synthesis-error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (activeLoopGen === genId) {
+        activeLoopGen = -1;
+      }
+    }
+  });
+  activeLoopPromise = next;
+}
+
+function sanitizeModelBaseUrl(baseUrl?: string): string {
+  const raw = (baseUrl || DEFAULT_HF_MODEL_BASE_URL).trim();
+  const origin =
+    typeof self !== "undefined" && self.location?.origin && self.location.origin !== "null"
+      ? self.location.origin
+      : "https://huggingface.co";
+  const parsed = new URL(raw, origin);
+  const isLocalHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
+  if (parsed.protocol !== "https:" && !isLocalHttp) {
+    throw new Error(`Unsupported model base URL protocol: ${parsed.protocol}`);
+  }
+  return parsed.href.replace(/\/+$/, "");
+}
+
+function buildCpuFallbackProfile(base: DeviceCapabilityProfile): DeviceCapabilityProfile {
+  return {
+    ...base,
+    tier: "wasm-simd",
+    adapterName: "WASM SIMD CPU",
+    hasShaderF16: false,
+    footerLabel: "Local CPU fallback",
+  };
+}
+
+async function handleInit(baseUrl: string, port?: MessagePort): Promise<void> {
+  modelBaseUrl = sanitizeModelBaseUrl(baseUrl);
+  if (port) {
+    audioPort = port;
+  }
+
+  if (initPromise) {
+    await initPromise;
+    return;
+  }
+
+  initPromise = (async () => {
+    const [, probed] = await Promise.all([opfs.init(), probeDeviceCapabilities()]);
+    profile = probed.profile;
+    probed.device?.destroy?.();
+    selectedSpec = selectModelSpec(profile);
+    scheduler = new ClausePriorityScheduler(profile.tier, profile.lookaheadClauses);
+
+    const [primaryCached, fallbackCached] = await Promise.all([
+      opfs.hasCacheEntry(selectedSpec.opfsKey, MIN_MODEL_BYTES),
+      selectedSpec.opfsKey !== WASM_Q8_MODEL_SPEC.opfsKey
+        ? opfs.hasCacheEntry(WASM_Q8_MODEL_SPEC.opfsKey, MIN_MODEL_BYTES)
+        : Promise.resolve(false),
+    ]);
+
+    if (!primaryCached && fallbackCached) {
+      selectedSpec = WASM_Q8_MODEL_SPEC;
+      profile = buildCpuFallbackProfile(profile);
+      scheduler = new ClausePriorityScheduler("wasm-simd", profile.lookaheadClauses);
+    }
+
+    post({
+      type: "ready-probe",
+      profile,
+      opfsPersistent: opfs.isPersistent,
+      opfsReason: opfs.unavailableReason,
+      modelCachedInOpfs: primaryCached || fallbackCached,
+    });
+  })().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
+
+  await initPromise;
+}
+
+async function fetchWithProgress(
+  url: string,
+  signal: AbortSignal | undefined,
+  phase: string,
+  fallbackTotal: number,
+  loadGen?: number
+): Promise<Uint8Array> {
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} downloading ${url}`);
+  }
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("text/html")) {
+    throw new Error(`Unexpected HTML response instead of model binary at ${url}`);
+  }
+
+  const contentLength = Number(res.headers.get("content-length"));
+  const hasKnownLength = Number.isInteger(contentLength) && contentLength > 0;
+  const total = hasKnownLength ? contentLength : fallbackTotal;
+  const emitProgress = (pct: number) => {
+    if (loadGen !== undefined && loadGen !== currentLoadGeneration) return;
+    post({ type: "load-progress", phase, percent: pct });
+  };
+
+  if (!res.body) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    emitProgress(100);
+    return bytes;
+  }
+
+  const reader = res.body.getReader();
+  let preallocated: Uint8Array | null = hasKnownLength ? new Uint8Array(contentLength) : null;
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  let lastPercent = -1;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (preallocated !== null) {
+      if (loaded + value.byteLength <= preallocated.byteLength) {
+        preallocated.set(value, loaded);
+      } else {
+        chunks.push(preallocated.subarray(0, loaded), value);
+        preallocated = null;
+      }
+    } else {
+      chunks.push(value);
+    }
+    loaded += value.byteLength;
+    const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 50;
+    if (pct !== lastPercent) {
+      lastPercent = pct;
+      emitProgress(pct);
+    }
+  }
+
+  if (preallocated !== null) {
+    if (hasKnownLength && !res.headers.get("content-encoding") && loaded < contentLength) {
+      throw new Error(`Incomplete download for ${url} (${loaded} of ${contentLength} bytes)`);
+    }
+    emitProgress(100);
+    return loaded === preallocated.byteLength ? preallocated : preallocated.subarray(0, loaded);
+  }
+
+  const out = new Uint8Array(loaded);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  chunks.length = 0;
+  emitProgress(100);
+  return out;
+}
+
+async function ensureVoicePackLoaded(voiceId: string, signal?: AbortSignal): Promise<Float32Array> {
+  const validVoiceId = assertValidVoiceId(voiceId);
+  if (activeVoicePack && loadedVoiceId === validVoiceId) {
+    return activeVoicePack;
+  }
+
+  const cacheKey = `voice_f32_${validVoiceId}.bin`;
+  const cached = await opfs.get(cacheKey);
+  if (cached && cached.byteLength >= MIN_VOICE_BYTES && cached.byteLength % 4 === 0) {
+    activeVoicePack =
+      cached.byteOffset % 4 === 0
+        ? new Float32Array(cached.buffer, cached.byteOffset, cached.byteLength / 4)
+        : new Float32Array(cached.slice().buffer);
+    loadedVoiceId = validVoiceId;
+    return activeVoicePack;
+  }
+
+  const voiceUrl = `${modelBaseUrl}/voices/${validVoiceId}.bin`;
+  const res = await fetch(voiceUrl, { signal });
+  if (!res.ok) {
+    throw new Error(`Failed to download voice "${validVoiceId}" (HTTP ${res.status})`);
+  }
+  const buf = await res.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  if (bytes.byteLength < MIN_VOICE_BYTES || bytes.byteLength % 4 !== 0) {
+    throw new Error(`Invalid voice pack "${validVoiceId}" (${bytes.byteLength} bytes)`);
+  }
+
+  await opfs.set(cacheKey, bytes);
+  reportOpfsDegradedIfNeeded();
+  activeVoicePack = new Float32Array(buf);
+  loadedVoiceId = validVoiceId;
+  return activeVoicePack;
+}
+
+async function loadModelBytesForSpec(
+  spec: KokoroModelSpec,
+  signal: AbortSignal,
+  loadGen: number
+): Promise<{ bytes: Uint8Array; fromCache: boolean }> {
+  const cached = await opfs.get(spec.opfsKey);
+  if (cached && cached.byteLength >= MIN_MODEL_BYTES) {
+    if (loadGen === currentLoadGeneration) {
+      post({ type: "load-progress", phase: "Loading cached Kokoro-82M from browser storage", percent: 80 });
+    }
+    return { bytes: cached, fromCache: true };
+  }
+
+  const bytes = await fetchWithProgress(
+    `${modelBaseUrl}/${spec.modelPath}`,
+    signal,
+    `Downloading Kokoro-82M (~${spec.approxMb} MB)`,
+    spec.approxMb * 1024 * 1024,
+    loadGen
+  );
+  if (signal.aborted || loadGen !== currentLoadGeneration) {
+    return { bytes, fromCache: false };
+  }
+  if (bytes.byteLength < MIN_MODEL_BYTES) {
+    throw new Error(`Downloaded model binary is unexpectedly small (${bytes.byteLength} bytes)`);
+  }
+
+  if (loadGen === currentLoadGeneration) {
+    post({ type: "load-progress", phase: "Caching model locally in browser storage", percent: 90 });
+  }
+  await opfs.set(spec.opfsKey, bytes);
+  reportOpfsDegradedIfNeeded();
+  return { bytes, fromCache: false };
+}
+
+async function createSessionWithFallback(
+  spec: KokoroModelSpec,
+  signal: AbortSignal,
+  loadGen: number
+): Promise<KokoroOnnxEngine> {
+  let primaryBytes: Uint8Array | null = null;
+  {
+    const loaded = await loadModelBytesForSpec(spec, signal, loadGen);
+    primaryBytes = loaded.bytes;
+  }
+  if (signal.aborted || loadGen !== currentLoadGeneration) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+
+  post({
+    type: "load-progress",
+    phase: spec.executionProviders.includes("webgpu")
+      ? "Compiling Kokoro-82M on WebGPU"
+      : "Initializing Kokoro-82M on WASM SIMD",
+    percent: 94,
+  });
+
+  try {
+    return await KokoroOnnxEngine.create(primaryBytes, profile!, spec.executionProviders);
+  } catch (err) {
+    primaryBytes = null;
+    if (!signal.aborted) {
+      await opfs.deleteCacheEntry(spec.opfsKey);
+    }
+    if (spec.opfsKey !== WASM_Q8_MODEL_SPEC.opfsKey && !signal.aborted && loadGen === currentLoadGeneration) {
+      console.warn("[KokoroWorker] Primary WebGPU model failed; retrying with Q8 WASM SIMD model:", err);
+      const q8 = await loadModelBytesForSpec(WASM_Q8_MODEL_SPEC, signal, loadGen);
+      if (signal.aborted || loadGen !== currentLoadGeneration) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      try {
+        return await KokoroOnnxEngine.create(q8.bytes, profile!, WASM_Q8_MODEL_SPEC.executionProviders);
+      } catch (q8Err) {
+        if (!signal.aborted) {
+          await opfs.deleteCacheEntry(WASM_Q8_MODEL_SPEC.opfsKey);
+        }
+        throw q8Err;
+      }
+    }
+    throw err;
+  }
+}
+
+async function handleLoadEngine(
+  language: PrimaryLanguage,
+  voiceId: string,
+  loadGen: number,
+  explicitBaseUrl?: string
+): Promise<void> {
+  if (explicitBaseUrl) {
+    modelBaseUrl = sanitizeModelBaseUrl(explicitBaseUrl);
+  }
+  if (!profile) {
+    await handleInit(modelBaseUrl);
+  }
+  if (loadGen !== currentLoadGeneration) return;
+
+  const validVoiceId = assertValidVoiceId(voiceId);
+
+  isPaused = true;
+  await stopActiveSynthesisLoop();
+  audioPort?.postMessage({ type: "flush" });
+  if (engine) {
+    await engine.destroy();
+    engine = null;
+  }
+  if (loadGen !== currentLoadGeneration) return;
+
+  const controller = new AbortController();
+  loadAbort = controller;
+  const signal = controller.signal;
+
+  try {
+    post({ type: "load-progress", phase: "Preparing Kokoro-82M voice engine", percent: 2 });
+
+    const [created, voicePack] = await Promise.all([
+      createSessionWithFallback(selectedSpec, signal, loadGen),
+      ensureVoicePackLoaded(validVoiceId, signal),
+    ]);
+
+    if (signal.aborted || loadGen !== currentLoadGeneration) {
+      await created.destroy();
+      return;
+    }
+
+    engine = created;
+    activeVoicePack = voicePack;
+    loadedVoiceId = validVoiceId;
+    activeLanguage = language;
+    activeVoiceId = validVoiceId;
+
+    let downgradedProfile: DeviceCapabilityProfile | undefined;
+    if (created.backendUsed === "wasm-simd" && profile && profile.tier !== "wasm-simd") {
+      selectedSpec = WASM_Q8_MODEL_SPEC;
+      profile = buildCpuFallbackProfile(profile);
+      downgradedProfile = profile;
+      scheduler = new ClausePriorityScheduler("wasm-simd", profile.lookaheadClauses);
+    }
+
+    post({ type: "load-progress", phase: "Ready", percent: 100 });
+    post({
+      type: "engine-loaded",
+      language,
+      voiceId: validVoiceId,
+      gpuMemoryMb: engine.estimatedMemoryMb,
+      backendUsed: engine.backendUsed,
+      ...(downgradedProfile ? { profile: downgradedProfile } : {}),
+    });
+  } catch (err) {
+    if (signal.aborted) {
+      post({ type: "load-error", message: "Download canceled." });
+      return;
+    }
+    if (loadGen !== currentLoadGeneration) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    post({ type: "load-error", message: msg });
+  } finally {
+    if (loadAbort === controller) {
+      loadAbort = null;
+    }
+  }
+}
+
+async function handleSwitchLanguage(
+  language: PrimaryLanguage,
+  voiceId: string,
+  switchGen: number
+): Promise<void> {
+  isPaused = true;
+  await stopActiveSynthesisLoop();
+  audioPort?.postMessage({ type: "flush" });
+  await opfs.clearActiveRecording();
+  currentClauses = [];
+  scheduler?.setDocument([]);
+
+  if (switchGen !== currentSwitchGeneration) return;
+  const controller = new AbortController();
+  switchAbort = controller;
+  const signal = controller.signal;
+
+  try {
+    const validVoiceId = assertValidVoiceId(voiceId);
+    await ensureVoicePackLoaded(validVoiceId, signal);
+    if (signal.aborted || switchGen !== currentSwitchGeneration) return;
+
+    activeLanguage = language;
+    activeVoiceId = validVoiceId;
+    post({
+      type: "engine-loaded",
+      language,
+      voiceId: validVoiceId,
+      gpuMemoryMb: engine?.estimatedMemoryMb ?? 0,
+      backendUsed: engine?.backendUsed ?? profile?.tier ?? "wasm-simd",
+    });
+  } catch (err) {
+    if (signal.aborted || switchGen !== currentSwitchGeneration) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    post({ type: "load-error", message: msg, duringLanguageSwitch: language });
+  }
+}
+
+async function runSynthesisLoop(genId: number): Promise<void> {
+  if (!engine || !activeVoicePack || !scheduler) return;
+
+  const voiceMeta = getVoiceById(activeVoiceId);
+  const langCode: LanguageCode = voiceMeta.language;
+
+  while (genId === currentRunGeneration) {
+    if (isPaused) {
+      await new Promise<void>((resolve) => {
+        pauseResumeResolver = resolve;
+      });
+      continue;
+    }
+
+    const clause = scheduler.nextClauseToSynthesize();
+    if (!clause) {
+      isPaused = true;
+      post({ type: "playback-complete" });
+      break;
+    }
+
+    const { tokenIds } = g2p.tokenize(clause.text, langCode);
+    if (tokenIds.length <= 2) {
+      if (opfs.isPersistent) {
+        await opfs.writeClausePcm16(clause.clauseId, new Uint8Array(0));
+        reportOpfsDegradedIfNeeded();
+      }
+      if (genId !== currentRunGeneration) break;
+      scheduler.markCached(clause.clauseId);
+      continue;
+    }
+
+    const result = await engine.synthesizeTokens(tokenIds, activeVoicePack, activeSpeed);
+    if (genId !== currentRunGeneration) break;
+
+    const audioSec = result.pcm.length / result.sampleRate;
+    const { rtf, needsPrebuffer } = scheduler.recordTiming(audioSec, result.computeMs);
+
+    let wroteToOpfs = false;
+    if (opfs.isPersistent) {
+      const pcm16 = float32ToInt16Pcm(result.pcm);
+      await opfs.writeClausePcm16(clause.clauseId, pcm16);
+      wroteToOpfs = opfs.isPersistent;
+      reportOpfsDegradedIfNeeded();
+    }
+    if (genId !== currentRunGeneration) break;
+
+    if (wroteToOpfs || !opfs.isPersistent) {
+      scheduler.markCached(clause.clauseId);
+    }
+
+    if (audioPort) {
+      const samples =
+        result.pcm.byteOffset === 0 && result.pcm.byteLength === result.pcm.buffer.byteLength
+          ? result.pcm
+          : result.pcm.slice();
+      audioPort.postMessage({ type: "chunk", clauseId: clause.clauseId, samples }, [samples.buffer]);
+    }
+
+    const ttfaMs = !sentFirstAudio ? Math.round(performance.now() - firstAudioStartTs) : undefined;
+    sentFirstAudio = true;
+
+    post({
+      type: "clause-synthesized",
+      clauseId: clause.clauseId,
+      ttfaMs,
+      rtf,
+      gpuMemoryMb: engine.estimatedMemoryMb,
+      bufferingCpu: needsPrebuffer,
+      backendUsed: result.backendUsed,
+    });
+
+    await yieldToWorkerMessageQueue();
+  }
+}
+
+async function handleExportWav(msg: {
+  text?: string;
+  language?: PrimaryLanguage;
+  voiceId?: string;
+  speed?: number;
+}): Promise<void> {
+  if (!engine || !activeVoicePack || !scheduler) {
+    post({ type: "export-error", message: "Load the voice engine before downloading audio." });
+    return;
+  }
+  if (!opfs.isPersistent) {
+    post({
+      type: "export-error",
+      message: opfs.unavailableReason ?? "Download unavailable when browser disk storage is restricted.",
+    });
+    return;
+  }
+
+  const wasPlaying = !isPaused && activeLoopGen === currentRunGeneration;
+  isExportingWav = true;
+  userPausedDuringExport = false;
+  resumeRequestedDuringExport = false;
+  try {
+    isPaused = true;
+    await stopActiveSynthesisLoop();
+
+    if (msg.text !== undefined) {
+      const targetLang = msg.language ?? activeLanguage;
+      const targetVoice = assertValidVoiceId(msg.voiceId ?? activeVoiceId);
+      const targetSpeed = msg.speed ?? activeSpeed;
+      await ensureVoicePackLoaded(targetVoice);
+      activeLanguage = targetLang;
+      activeVoiceId = targetVoice;
+      activeSpeed = targetSpeed;
+      currentClauses = splitIntoClauses(msg.text, getVoiceById(targetVoice).primaryLanguage, {
+        openingMaxChars: profile?.openingMaxChars,
+        steadyMaxChars: profile?.steadyMaxChars,
+      });
+      await opfs.clearActiveRecording();
+      currentRunGeneration = scheduler.setDocument(currentClauses);
+      post({ type: "clauses-ready", clauses: currentClauses });
+    } else if (loadedVoiceId !== activeVoiceId) {
+      await ensureVoicePackLoaded(activeVoiceId);
+    }
+
+    const missing = scheduler.missingClausesForFullExport();
+    const total = currentClauses.length;
+    let completed = total - missing.length;
+    post({ type: "export-progress", completed, total });
+
+    const voiceMeta = getVoiceById(activeVoiceId);
+    for (const clause of missing) {
+      const { tokenIds } = g2p.tokenize(clause.text, voiceMeta.language);
+      if (tokenIds.length > 2) {
+        const res = await engine.synthesizeTokens(tokenIds, activeVoicePack, activeSpeed);
+        await opfs.writeClausePcm16(clause.clauseId, float32ToInt16Pcm(res.pcm));
+      } else {
+        await opfs.writeClausePcm16(clause.clauseId, new Uint8Array(0));
+      }
+      if (!opfs.isPersistent) {
+        reportOpfsDegradedIfNeeded();
+        throw new Error(opfs.unavailableReason ?? "OPFS storage error while preparing WAV.");
+      }
+      scheduler.markCached(clause.clauseId);
+      completed++;
+      post({ type: "export-progress", completed, total });
+    }
+
+    const orderedIds = currentClauses.map((c) => c.clauseId);
+    const { parts, totalBytes } = await opfs.getOrderedClauseParts(orderedIds);
+    const blob = assembleWavBlob(parts, totalBytes, KOKORO_SAMPLE_RATE);
+    const blobUrl = URL.createObjectURL(blob);
+    const filename = `kokoro-${activeLanguage}-${activeVoiceId}.wav`;
+    post({ type: "export-ready", blobUrl, filename });
+  } catch (err) {
+    post({ type: "export-error", message: err instanceof Error ? err.message : String(err) });
+  } finally {
+    isExportingWav = false;
+    const shouldResume = (wasPlaying && !userPausedDuringExport) || resumeRequestedDuringExport;
+    userPausedDuringExport = false;
+    resumeRequestedDuringExport = false;
+    if (shouldResume && currentClauses.length > 0) {
+      isPaused = false;
+      scheduleSynthesisLoop(currentRunGeneration);
+    }
+  }
+}
+
+async function processQueuedMessage(
+  msg: WorkerInboundMessage,
+  transferredPort?: MessagePort,
+  enqueuedGen?: number
+): Promise<void> {
+  switch (msg.type) {
+    case "init":
+      await handleInit(msg.modelBaseUrl, msg.audioPort ?? transferredPort);
+      break;
+    case "load-engine": {
+      const loadGen = enqueuedGen ?? currentLoadGeneration;
+      if (loadGen !== currentLoadGeneration) return;
+      await handleLoadEngine(msg.language, msg.voiceId, loadGen, msg.modelBaseUrl);
+      break;
+    }
+    case "switch-language": {
+      const switchGen = enqueuedGen ?? currentSwitchGeneration;
+      if (switchGen !== currentSwitchGeneration) return;
+      await handleSwitchLanguage(msg.language, msg.voiceId, switchGen);
+      break;
+    }
+    case "speak": {
+      const validVoiceId = assertValidVoiceId(msg.voiceId);
+      if (!engine) {
+        const loadGen = ++currentLoadGeneration;
+        loadAbort?.abort();
+        await handleLoadEngine(msg.language, validVoiceId, loadGen);
+        if (!engine) return;
+      }
+      await stopActiveSynthesisLoop();
+      await ensureVoicePackLoaded(validVoiceId);
+      activeLanguage = msg.language;
+      activeVoiceId = validVoiceId;
+      activeSpeed = msg.speed;
+      isPaused = false;
+      sentFirstAudio = false;
+      firstAudioStartTs = performance.now();
+
+      currentClauses = splitIntoClauses(msg.text, getVoiceById(validVoiceId).primaryLanguage, {
+        openingMaxChars: profile?.openingMaxChars,
+        steadyMaxChars: profile?.steadyMaxChars,
+      });
+      audioPort?.postMessage({ type: "flush" });
+      await opfs.clearActiveRecording();
+      currentRunGeneration = scheduler!.setDocument(currentClauses);
+      if (msg.startParagraph !== undefined && msg.startParagraph > 0) {
+        currentRunGeneration = scheduler!.jumpToParagraph(msg.startParagraph).generationId;
+      }
+      wakePauseWaiter();
+      post({ type: "clauses-ready", clauses: currentClauses });
+      scheduleSynthesisLoop(currentRunGeneration);
+      break;
+    }
+    case "jump-paragraph": {
+      if (!scheduler) return;
+      await stopActiveSynthesisLoop();
+      isPaused = false;
+      sentFirstAudio = false;
+      firstAudioStartTs = performance.now();
+      audioPort?.postMessage({ type: "flush" });
+      currentRunGeneration = scheduler.jumpToParagraph(msg.paragraphIndex).generationId;
+      wakePauseWaiter();
+      scheduleSynthesisLoop(currentRunGeneration);
+      break;
+    }
+    case "jump-clause": {
+      if (!scheduler) return;
+      await stopActiveSynthesisLoop();
+      isPaused = false;
+      audioPort?.postMessage({ type: "flush" });
+      currentRunGeneration = scheduler.jumpToClauseIndex(msg.clauseIndex).generationId;
+      wakePauseWaiter();
+      scheduleSynthesisLoop(currentRunGeneration);
+      break;
+    }
+    case "update-voice-speed": {
+      if (!scheduler) return;
+      const validVoiceId = assertValidVoiceId(msg.voiceId);
+      await stopActiveSynthesisLoop();
+      await ensureVoicePackLoaded(validVoiceId);
+      activeVoiceId = validVoiceId;
+      activeSpeed = msg.speed;
+      audioPort?.postMessage({ type: "flush" });
+      await opfs.clearActiveRecording();
+      currentRunGeneration = scheduler.invalidateRecording(true);
+      wakePauseWaiter();
+      if (!isPaused && currentClauses.length > 0) {
+        scheduleSynthesisLoop(currentRunGeneration);
+      }
+      break;
+    }
+    case "stop-for-edit":
+      isPaused = true;
+      if (msg.invalidateAudio) {
+        await stopActiveSynthesisLoop();
+        audioPort?.postMessage({ type: "flush" });
+        await opfs.clearActiveRecording();
+        currentClauses = [];
+        scheduler?.setDocument([]);
+      }
+      break;
+    case "export-wav":
+      await handleExportWav(msg);
+      break;
+    default:
+      break;
+  }
+}
+
+ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
+  const msg = event.data;
+  if (!msg) return;
+
+  if (msg.type === "cancel-load") {
+    currentLoadGeneration++;
+    const hadActiveAbort = loadAbort !== null;
+    loadAbort?.abort();
+    if (!hadActiveAbort) {
+      post({ type: "load-error", message: "Download canceled." });
+    }
+    return;
+  }
+  if (msg.type === "pause") {
+    isPaused = true;
+    if (isExportingWav) {
+      userPausedDuringExport = true;
+      resumeRequestedDuringExport = false;
+    }
+    return;
+  }
+  if (msg.type === "resume") {
+    if (isExportingWav) {
+      resumeRequestedDuringExport = true;
+      userPausedDuringExport = false;
+      return;
+    }
+    isPaused = false;
+    wakePauseWaiter();
+    if (activeLoopGen !== currentRunGeneration && currentClauses.length > 0 && engine && scheduler) {
+      scheduleSynthesisLoop(currentRunGeneration);
+    }
+    return;
+  }
+
+  let enqueuedGen: number | undefined;
+  if (msg.type === "load-engine") {
+    enqueuedGen = ++currentLoadGeneration;
+    loadAbort?.abort();
+  } else if (msg.type === "switch-language") {
+    enqueuedGen = ++currentSwitchGeneration;
+    switchAbort?.abort();
+  }
+
+  const transferredPort = event.ports[0];
+  messageQueue = messageQueue
+    .catch(() => {})
+    .then(() => processQueuedMessage(msg, transferredPort, enqueuedGen))
+    .catch((err) => {
+      post({
+        type: "synthesis-error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
+};
