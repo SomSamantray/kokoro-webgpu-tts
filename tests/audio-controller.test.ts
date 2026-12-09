@@ -1,0 +1,260 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AudioStreamController, type AudioProgressSnapshot } from "../src/audio/controller";
+
+class MockAudioBuffer {
+  readonly numberOfChannels: number;
+  readonly length: number;
+  readonly sampleRate: number;
+  readonly duration: number;
+  readonly channelData: Float32Array;
+
+  constructor(channels: number, length: number, sampleRate: number) {
+    this.numberOfChannels = channels;
+    this.length = length;
+    this.sampleRate = sampleRate;
+    this.duration = length / sampleRate;
+    this.channelData = new Float32Array(length);
+  }
+
+  getChannelData(): Float32Array {
+    return this.channelData;
+  }
+}
+
+class MockBufferSource {
+  buffer: MockAudioBuffer | null = null;
+  onended: (() => void) | null = null;
+  startedAt: number | null = null;
+  stopped = false;
+  disconnected = false;
+
+  connect = vi.fn();
+  disconnect = vi.fn(() => {
+    this.disconnected = true;
+  });
+  start = vi.fn((when = 0) => {
+    this.startedAt = when;
+  });
+  stop = vi.fn(() => {
+    this.stopped = true;
+  });
+}
+
+class MockAudioContext {
+  state: string = "suspended";
+  sampleRate = 48000;
+  currentTime = 0;
+  destination = {};
+  onstatechange: (() => void) | null = null;
+  createdBuffers: MockAudioBuffer[] = [];
+  createdSources: MockBufferSource[] = [];
+  blockResume = false;
+
+  resume = vi.fn(async () => {
+    if (this.blockResume) {
+      throw new DOMException("Autoplay blocked", "NotAllowedError");
+    }
+    this.state = "running";
+    this.onstatechange?.();
+  });
+
+  suspend = vi.fn(async () => {
+    this.state = "suspended";
+    this.onstatechange?.();
+  });
+
+  close = vi.fn(async () => {
+    this.state = "closed";
+  });
+
+  createBuffer(channels: number, length: number, sampleRate: number): AudioBuffer {
+    const buf = new MockAudioBuffer(channels, length, sampleRate);
+    this.createdBuffers.push(buf);
+    return buf as unknown as AudioBuffer;
+  }
+
+  createBufferSource(): AudioBufferSourceNode {
+    const src = new MockBufferSource();
+    this.createdSources.push(src);
+    return src as unknown as AudioBufferSourceNode;
+  }
+}
+
+describe("AudioStreamController (universal native-rate gapless playback & iOS unlock)", () => {
+  let activeCtx: MockAudioContext | null = null;
+  let audioSession: { type: string };
+  let playedAudioElements: Array<{ src: string; playCalls: number }>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    activeCtx = null;
+    audioSession = { type: "ambient" };
+    playedAudioElements = [];
+
+    const Ctor = vi.fn(() => {
+      activeCtx = new MockAudioContext();
+      return activeCtx;
+    });
+
+    vi.stubGlobal("window", {
+      AudioContext: Ctor,
+    });
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+      maxTouchPoints: 5,
+      audioSession,
+    });
+    vi.stubGlobal("document", {
+      createElement: vi.fn((tag: string) => {
+        if (tag === "audio") {
+          const rec = { src: "", playCalls: 0 };
+          playedAudioElements.push(rec);
+          return {
+            currentTime: 0,
+            preload: "",
+            set src(v: string) {
+              rec.src = v;
+            },
+            get src() {
+              return rec.src;
+            },
+            setAttribute: vi.fn(),
+            play: vi.fn(() => {
+              rec.playCalls++;
+              return Promise.resolve();
+            }),
+            pause: vi.fn(),
+          };
+        }
+        return {};
+      }),
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("lazily constructs a native-rate AudioContext on unlock(), sets audioSession=playback, and recovers from iOS interrupted state", async () => {
+    const progress: AudioProgressSnapshot[] = [];
+    const ctrl = new AudioStreamController({ onProgress: (s) => progress.push(s) });
+
+    // No AudioContext constructed on instantiation (prevents pre-gesture mobile lock)
+    expect(activeCtx).toBeNull();
+    expect(ctrl.isDrained).toBe(true);
+
+    ctrl.unlock({ forPlayback: true });
+    expect(activeCtx).not.toBeNull();
+    expect(activeCtx!.sampleRate).toBe(48000);
+    expect(audioSession.type).toBe("playback");
+    // 1-sample silent Web Audio unlock pulse played immediately
+    expect(activeCtx!.createdSources.length).toBe(1);
+    expect(activeCtx!.createdBuffers[0].length).toBe(1);
+    await Promise.resolve();
+    expect(ctrl.isRunning).toBe(true);
+
+    // Simulate iOS phone call / app switch transitioning AudioContext to "interrupted"
+    activeCtx!.state = "interrupted";
+    activeCtx!.onstatechange?.();
+    ctrl.unlock({ forPlayback: true });
+    expect(activeCtx!.resume).toHaveBeenCalledTimes(2);
+    // Recovering from iOS interrupted triggers the silent <audio> playback-session unlock
+    expect(playedAudioElements.length).toBe(1);
+    expect(playedAudioElements[0].src.startsWith("data:audio/wav;base64,")).toBe(true);
+    expect(playedAudioElements[0].playCalls).toBe(1);
+    await ctrl.close();
+  });
+
+  it("chains 24 kHz buffers gaplessly on a 48 kHz native context, enforces rolling window & backpressure, and rejects stale generations", async () => {
+    const progress: AudioProgressSnapshot[] = [];
+    const throttles: boolean[] = [];
+    const ctrl = new AudioStreamController(
+      {
+        onProgress: (s) => progress.push(s),
+        onThrottleChange: (t) => throttles.push(t),
+      },
+      { isMobile: true }
+    );
+
+    ctrl.resume();
+    await Promise.resolve();
+
+    // Enqueue 6 chunks of 3 seconds each (18s > 15s mobile high-water)
+    const threeSec = new Float32Array(24000 * 3).fill(0.25);
+    for (let i = 0; i < 6; i++) {
+      ctrl.enqueueChunk(1, i, threeSec.slice(), 24000);
+    }
+
+    // Backpressure triggered at >=15s
+    expect(throttles).toEqual([true]);
+    // Rolling window caps scheduled AudioBufferSourceNodes at 4 (+ 1 initial silent unlock pulse = 5)
+    expect(activeCtx!.createdSources.length).toBe(5);
+    expect(ctrl.isDrained).toBe(false);
+
+    const s0 = activeCtx!.createdSources[1];
+    const s1 = activeCtx!.createdSources[2];
+    expect(s0.buffer!.sampleRate).toBe(24000);
+    expect(s0.startedAt).toBeCloseTo(0.05, 5); // 50ms cold-start lead-in
+    expect(s1.startedAt).toBeCloseTo(3.05, 5); // gapless chaining
+
+    // Stale generation chunks are dropped after flush(2)
+    ctrl.flush(2);
+    expect(s0.stopped).toBe(true);
+    expect(s0.disconnected).toBe(true);
+    expect(ctrl.isDrained).toBe(true);
+    expect(throttles).toEqual([true, false]);
+
+    ctrl.enqueueChunk(1, 99, threeSec.slice(), 24000);
+    expect(ctrl.isDrained).toBe(true); // gen 1 < minGen 2 dropped
+
+    ctrl.enqueueChunk(2, 10, new Float32Array(24000).fill(0.2), 24000);
+    expect(ctrl.isDrained).toBe(false);
+    const sNext = activeCtx!.createdSources.at(-1)!;
+    sNext.onended?.();
+    expect(ctrl.isDrained).toBe(true);
+    expect(progress.at(-1)).toMatchObject({ activeClauseId: 10, drained: true });
+
+    await ctrl.close();
+  });
+
+  it("holds chunks while paused or suspended, reconciles rapid pause/resume, and reports audioBlocked if autoplay refuses", async () => {
+    const blockedEvents: boolean[] = [];
+    const ctrl = new AudioStreamController({
+      onProgress: () => {},
+      onBlockedChange: (b) => blockedEvents.push(b),
+    });
+
+    // Chunks arriving while paused stay in pendingChunks (not drained, not scheduled)
+    ctrl.enqueueChunk(1, 0, new Float32Array(12000).fill(0.3), 24000);
+    expect(ctrl.isDrained).toBe(false);
+    expect(activeCtx).toBeNull();
+
+    // Autoplay refusal surfaces audioBlocked without losing pending chunks
+    ctrl.unlock({ forPlayback: true });
+    activeCtx!.blockResume = true;
+    activeCtx!.state = "suspended";
+    ctrl.resume();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(blockedEvents).toEqual([true]);
+    expect(ctrl.isDrained).toBe(false);
+
+    // User taps unmute -> autoplay allowed -> blocked clears & pending chunk schedules immediately
+    activeCtx!.blockResume = false;
+    ctrl.resume();
+    await Promise.resolve();
+    expect(blockedEvents).toEqual([true, false]);
+    // 1 unlock pulse + 1 scheduled speech chunk = 2
+    expect(activeCtx!.createdSources.length).toBe(2);
+
+    // Pause suspends hardware context; rapid resume recovers cleanly
+    ctrl.pause();
+    expect(activeCtx!.suspend).toHaveBeenCalledTimes(1);
+    ctrl.resume();
+    await Promise.resolve();
+    expect(ctrl.isRunning).toBe(true);
+
+    await ctrl.close();
+  });
+});
