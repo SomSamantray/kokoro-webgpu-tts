@@ -60,8 +60,13 @@ export type WorkerInboundMessage =
       resumePlayback: boolean;
       generationId: number;
     }
-  | { type: "pause"; bufferedAheadCount?: number; suppressLookahead?: boolean }
-  | { type: "resume" }
+  | {
+      type: "pause";
+      bufferedAheadCount?: number;
+      suppressLookahead?: boolean;
+      generationId?: number;
+    }
+  | { type: "resume"; generationId?: number }
   | { type: "synthesis-throttle"; paused: boolean }
   | { type: "stop-for-edit"; invalidateAudio: boolean; generationId?: number }
   | {
@@ -158,6 +163,7 @@ let canceledLoadGen = -1;
 let switchAbort: AbortController | null = null;
 let currentSwitchGeneration = 0;
 let isPaused = true;
+let lastControlPaused = true;
 let isTabHidden = false;
 let pauseLookaheadRemaining = 0;
 let pauseControlSeq = 0;
@@ -188,6 +194,7 @@ interface CachedSpeculativeClause {
 }
 
 let speculativeToken = 0;
+let speculativeStopAfterClause = false;
 let speculativeKey: string | null = null;
 let speculativeClauses: DocumentClause[] = [];
 let speculativeCache = new Map<number, CachedSpeculativeClause>();
@@ -205,6 +212,7 @@ function isFastBackendForHeadStart(): boolean {
 
 function cancelSpeculativePrebuffer(clearCache = true): void {
   speculativeToken++;
+  speculativeStopAfterClause = false;
   if (clearCache) {
     speculativeKey = null;
     speculativeClauses = [];
@@ -263,10 +271,14 @@ async function stopActiveSynthesisLoop(): Promise<void> {
 }
 
 function scheduleSynthesisLoop(playbackGen: number): void {
+  cancelSpeculativePrebuffer(false);
   const token = ++currentLoopToken;
-  const prev = activeLoopPromise ?? Promise.resolve();
+  const prev = Promise.all([
+    (activeLoopPromise ?? Promise.resolve()).catch(() => {}),
+    (speculativeLoopPromise ?? Promise.resolve()).catch(() => {}),
+  ]);
   runningLoopToken = token;
-  const next = prev.catch(() => {}).then(async () => {
+  const next = prev.then(async () => {
     if (token !== currentLoopToken) return;
     try {
       await runSynthesisLoop(token, playbackGen);
@@ -364,7 +376,7 @@ function studioPhaseForPercent(pct: number): string {
   if (pct < 45) return "Preparing studio voice";
   if (pct < 80) return "Tuning voice acoustics";
   if (pct < 94) return "Encoding neural voice";
-  return "Composing fluid speech";
+  return "Finalizing studio voice";
 }
 
 function toFriendlyLoadError(err: unknown): string {
@@ -536,7 +548,7 @@ async function createSessionWithFallback(
 
   post({
     type: "load-progress",
-    phase: "Composing fluid speech",
+    phase: "Finalizing studio voice",
     percent: 94,
   });
 
@@ -655,8 +667,10 @@ async function handleSwitchLanguage(
   playbackGen: number
 ): Promise<void> {
   isPaused = true;
+  pauseLookaheadRemaining = 0;
   isThrottled = false;
   currentPlaybackGen = Math.max(currentPlaybackGen, playbackGen);
+  await stopSpeculativePrebuffer(true);
   await stopActiveSynthesisLoop();
   post({ type: "audio-flush", generationId: currentPlaybackGen });
   await opfs.clearActiveRecording();
@@ -798,7 +812,7 @@ function startSpeculativePrebuffer(msg: {
     pauseLookaheadRemaining > 0 ||
     isExportingWav ||
     activeMutationCount > 0 ||
-    runningLoopToken === currentLoopToken
+    runningLoopToken !== -1
   ) {
     return;
   }
@@ -815,116 +829,134 @@ function startSpeculativePrebuffer(msg: {
     return;
   }
 
+  speculativeStopAfterClause = false;
   const myToken = ++speculativeToken;
-  const prev = speculativeLoopPromise ?? Promise.resolve();
-  speculativeLoopPromise = prev
-    .catch(() => {})
-    .then(async () => {
+  const prev = Promise.all([
+    (speculativeLoopPromise ?? Promise.resolve()).catch(() => {}),
+    (activeLoopPromise ?? Promise.resolve()).catch(() => {}),
+  ]);
+  speculativeLoopPromise = prev.then(async () => {
+    if (
+      myToken !== speculativeToken ||
+      speculativeStopAfterClause ||
+      !engine ||
+      isTabHidden ||
+      !isPaused ||
+      pauseLookaheadRemaining > 0 ||
+      isExportingWav ||
+      activeMutationCount > 0 ||
+      runningLoopToken !== -1
+    ) {
+      return;
+    }
+
+    try {
+      await ensureVoicePackLoaded(validVoiceId);
+    } catch {
+      // Silent head-start ignores transient voice-fetch issues; explicit Speak will surface if needed.
+      return;
+    }
+    if (
+      myToken !== speculativeToken ||
+      speculativeStopAfterClause ||
+      !engine ||
+      !activeVoicePack ||
+      !isPaused ||
+      runningLoopToken !== -1
+    ) {
+      return;
+    }
+
+    if (speculativeKey !== msg.key) {
+      speculativeKey = msg.key;
+      speculativeClauses = clauses;
+      speculativeCache.clear();
+    }
+
+    for (let idx = 0; idx < targetCount; idx++) {
       if (
         myToken !== speculativeToken ||
+        speculativeStopAfterClause ||
         !engine ||
+        !activeVoicePack ||
         isTabHidden ||
         !isPaused ||
+        pauseLookaheadRemaining > 0 ||
         isExportingWav ||
-        activeMutationCount > 0
+        activeMutationCount > 0 ||
+        runningLoopToken !== -1
       ) {
-        return;
+        break;
       }
+      const clause = clauses[idx];
+      if (!clause || speculativeCache.has(clause.clauseId)) continue;
 
-      try {
-        await ensureVoicePackLoaded(validVoiceId);
-      } catch {
-        // Silent head-start ignores transient voice-fetch issues; explicit Speak will surface if needed.
-        return;
-      }
-      if (myToken !== speculativeToken || !engine || !activeVoicePack || !isPaused) return;
-
-      if (speculativeKey !== msg.key) {
-        speculativeKey = msg.key;
-        speculativeClauses = clauses;
-        speculativeCache.clear();
-      }
-
-      for (let idx = 0; idx < targetCount; idx++) {
-        if (
-          myToken !== speculativeToken ||
-          !engine ||
-          !activeVoicePack ||
-          isTabHidden ||
-          !isPaused ||
-          isExportingWav ||
-          activeMutationCount > 0
-        ) {
-          break;
-        }
-        const clause = clauses[idx];
-        if (!clause || speculativeCache.has(clause.clauseId)) continue;
-
-        const isFinalClause = idx === clauses.length - 1;
-        const synthPromise: Promise<CachedSpeculativeClause | null> = synthesizePolishedClause(
-          clause.text,
-          voiceMeta.language,
-          voiceMeta.primaryLanguage,
-          clause.breakKind ?? "sentence",
-          isFinalClause,
-          0,
-          () => myToken !== speculativeToken,
-          msg.speed
-        ).then((res) => {
-          if (!res) return null;
-          return {
-            clauseId: clause.clauseId,
-            pcm: res.pcm,
-            sampleRate: res.sampleRate,
-            speechDurationSec: res.speechDurationSec,
-            computeMs: res.computeMs,
-            backendUsed: res.backendUsed,
-          };
-        });
-
-        speculativeInFlight = {
-          key: msg.key,
+      const isFinalClause = idx === clauses.length - 1;
+      const synthPromise: Promise<CachedSpeculativeClause | null> = synthesizePolishedClause(
+        clause.text,
+        voiceMeta.language,
+        voiceMeta.primaryLanguage,
+        clause.breakKind ?? "sentence",
+        isFinalClause,
+        0,
+        () => myToken !== speculativeToken,
+        msg.speed
+      ).then((res) => {
+        if (!res) return null;
+        return {
           clauseId: clause.clauseId,
-          promise: synthPromise,
+          pcm: res.pcm,
+          sampleRate: res.sampleRate,
+          speechDurationSec: res.speechDurationSec,
+          computeMs: res.computeMs,
+          backendUsed: res.backendUsed,
         };
+      });
 
-        let cached: CachedSpeculativeClause | null = null;
-        try {
-          cached = await synthPromise;
-        } catch {
-          cached = null;
-        } finally {
-          if (speculativeInFlight?.promise === synthPromise) {
-            speculativeInFlight = null;
-          }
+      speculativeInFlight = {
+        key: msg.key,
+        clauseId: clause.clauseId,
+        promise: synthPromise,
+      };
+
+      let cached: CachedSpeculativeClause | null = null;
+      try {
+        cached = await synthPromise;
+      } catch {
+        cached = null;
+      } finally {
+        if (speculativeInFlight?.promise === synthPromise) {
+          speculativeInFlight = null;
         }
-
-        if (!cached) continue;
-        lastMeasuredRtf = cached.speechDurationSec / Math.max(0.001, cached.computeMs / 1000);
-        if (speculativeKey === msg.key) {
-          speculativeCache.set(clause.clauseId, cached);
-          // Eagerly transfer a copy to the main thread before starting Sentence 2 so Speak
-          // never waits behind a second background inference.
-          const samplesCopy = cached.pcm.slice();
-          ctx.postMessage(
-            {
-              type: "prebuffer-chunk",
-              key: msg.key,
-              clauseId: clause.clauseId,
-              clauses,
-              samples: samplesCopy,
-              sampleRate: cached.sampleRate,
-              speechDurationSec: cached.speechDurationSec,
-              computeMs: cached.computeMs,
-              backendUsed: cached.backendUsed,
-            } satisfies WorkerOutboundMessage,
-            [samplesCopy.buffer]
-          );
-        }
-
-        await yieldToWorkerMessageQueue();
       }
-    });
+
+      if (!cached) continue;
+      lastMeasuredRtf = cached.speechDurationSec / Math.max(0.001, cached.computeMs / 1000);
+      if (speculativeKey === msg.key) {
+        speculativeCache.set(clause.clauseId, cached);
+        // Eagerly transfer a copy to the main thread before starting Sentence 2 so Speak
+        // never waits behind a second background inference.
+        const samplesCopy = cached.pcm.slice();
+        ctx.postMessage(
+          {
+            type: "prebuffer-chunk",
+            key: msg.key,
+            clauseId: clause.clauseId,
+            clauses,
+            samples: samplesCopy,
+            sampleRate: cached.sampleRate,
+            speechDurationSec: cached.speechDurationSec,
+            computeMs: cached.computeMs,
+            backendUsed: cached.backendUsed,
+          } satisfies WorkerOutboundMessage,
+          [samplesCopy.buffer]
+        );
+      }
+
+      if (speculativeStopAfterClause) break;
+      await yieldToWorkerMessageQueue();
+    }
+  });
 }
 
 async function runSynthesisLoop(loopToken: number, playbackGen: number): Promise<void> {
@@ -1052,12 +1084,24 @@ async function runSynthesisLoop(loopToken: number, playbackGen: number): Promise
       backendUsed: result.backendUsed,
     });
 
+    const reachedFinalActive = isFinalClause && !isPaused;
+    if (reachedFinalActive) {
+      // Emit playback-complete right after the final clause's audio-chunk so short final
+      // clauses never flash "Preparing speech…" while awaiting disk persistence.
+      post({ type: "playback-complete", generationId: playbackGen });
+    }
+
     if (pcm16 && opfs.isPersistent) {
       await opfs.writeClausePcm16(clause.clauseId, pcm16);
       reportOpfsDegradedIfNeeded();
     }
     if (loopToken !== currentLoopToken) break;
     scheduler.markCached(clause.clauseId);
+
+    if (reachedFinalActive) {
+      isPaused = true;
+      break;
+    }
 
     if (isPaused && pauseLookaheadRemaining > 0) {
       pauseLookaheadRemaining = Math.max(0, pauseLookaheadRemaining - 1);
@@ -1219,10 +1263,10 @@ async function processQueuedMessage(
           (msg.startParagraph === undefined || msg.startParagraph === 0);
 
         // Preempt speculative head-start between clauses, preserving cache when the key matches
-        // and joining an in-flight Sentence 0 rather than aborting and restarting it.
-        cancelSpeculativePrebuffer(false);
+        // and joining an in-flight matching sentence WITHOUT bumping speculativeToken first!
         const inFlight = speculativeInFlight;
         if (wantsSpeculativeJoin && inFlight && inFlight.key === msg.speculativeKey) {
+          speculativeStopAfterClause = true;
           const joined = await inFlight.promise.catch(() => null);
           if (joined && speculativeKey === msg.speculativeKey) {
             speculativeCache.set(joined.clauseId, joined);
@@ -1242,7 +1286,10 @@ async function processQueuedMessage(
         activeLanguage = msg.language;
         activeVoiceId = validVoiceId;
         activeSpeed = msg.speed;
-        const pausedAfterEnqueue = enqueuedPauseSeq !== undefined && pauseControlSeq !== enqueuedPauseSeq;
+        const pausedAfterEnqueue =
+          enqueuedPauseSeq !== undefined &&
+          pauseControlSeq !== enqueuedPauseSeq &&
+          lastControlPaused;
         isPaused = pausedAfterEnqueue;
         isThrottled = false;
         currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
@@ -1256,7 +1303,7 @@ async function processQueuedMessage(
           });
 
         const skippedSet = new Set(msg.skipCachedClauseIds ?? []);
-        if (skippedSet.size === 0) {
+        if (!matchedSpeculative || skippedSet.size === 0) {
           post({ type: "audio-flush", generationId: currentPlaybackGen });
         }
         await opfs.clearActiveRecording();
@@ -1268,11 +1315,15 @@ async function processQueuedMessage(
         post({ type: "clauses-ready", clauses: currentClauses, generationId: currentPlaybackGen });
 
         let consecutiveReused = 0;
-        if (reusedCache && !isPaused) {
+        let finishedAllViaCache = false;
+        if (reusedCache) {
           for (let i = 0; i < currentClauses.length; i++) {
             const clause = currentClauses[i];
             const cached = reusedCache.get(clause.clauseId);
             if (!cached) break;
+            const alreadyStagedOnMain = skippedSet.has(clause.clauseId);
+            if (isPaused && !alreadyStagedOnMain) break;
+
             consecutiveReused++;
             const { rtf, needsPrebuffer } = scheduler!.recordTiming(
               cached.speechDurationSec,
@@ -1280,7 +1331,7 @@ async function processQueuedMessage(
             );
             lastMeasuredRtf = rtf;
 
-            if (!skippedSet.has(clause.clauseId)) {
+            if (!alreadyStagedOnMain) {
               const samples = cached.pcm.slice();
               ctx.postMessage(
                 {
@@ -1305,6 +1356,11 @@ async function processQueuedMessage(
               bufferingCpu: needsPrebuffer,
               backendUsed: cached.backendUsed,
             });
+            const isFinalDocClause = i === currentClauses.length - 1;
+            if (isFinalDocClause && !isPaused) {
+              finishedAllViaCache = true;
+              post({ type: "playback-complete", generationId: currentPlaybackGen });
+            }
             if (opfs.isPersistent) {
               await opfs.writeClausePcm16(clause.clauseId, float32ToInt16Pcm(cached.pcm));
               reportOpfsDegradedIfNeeded();
@@ -1316,7 +1372,9 @@ async function processQueuedMessage(
           }
         }
 
-        if (!isPaused) {
+        if (finishedAllViaCache) {
+          isPaused = true;
+        } else if (!isPaused) {
           scheduleSynthesisLoop(currentPlaybackGen);
         }
         break;
@@ -1326,7 +1384,10 @@ async function processQueuedMessage(
         pauseLookaheadRemaining = 0;
         await stopSpeculativePrebuffer(true);
         await stopActiveSynthesisLoop();
-        const pausedAfterEnqueue = enqueuedPauseSeq !== undefined && pauseControlSeq !== enqueuedPauseSeq;
+        const pausedAfterEnqueue =
+          enqueuedPauseSeq !== undefined &&
+          pauseControlSeq !== enqueuedPauseSeq &&
+          lastControlPaused;
         isPaused = pausedAfterEnqueue;
         isThrottled = false;
         currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
@@ -1345,7 +1406,10 @@ async function processQueuedMessage(
         pauseLookaheadRemaining = 0;
         await stopSpeculativePrebuffer(true);
         await stopActiveSynthesisLoop();
-        const pausedAfterEnqueue = enqueuedPauseSeq !== undefined && pauseControlSeq !== enqueuedPauseSeq;
+        const pausedAfterEnqueue =
+          enqueuedPauseSeq !== undefined &&
+          pauseControlSeq !== enqueuedPauseSeq &&
+          lastControlPaused;
         isPaused = pausedAfterEnqueue;
         isThrottled = false;
         currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
@@ -1368,7 +1432,10 @@ async function processQueuedMessage(
         activeSpeed = msg.speed;
         isThrottled = false;
         currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
-        const pausedAfterEnqueue = enqueuedPauseSeq !== undefined && pauseControlSeq !== enqueuedPauseSeq;
+        const pausedAfterEnqueue =
+          enqueuedPauseSeq !== undefined &&
+          pauseControlSeq !== enqueuedPauseSeq &&
+          lastControlPaused;
         isPaused = pausedAfterEnqueue ? true : !msg.resumePlayback;
         post({ type: "audio-flush", generationId: currentPlaybackGen });
         await opfs.clearActiveRecording();
@@ -1434,7 +1501,11 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
   }
   if (msg.type === "pause") {
     isPaused = true;
+    lastControlPaused = true;
     pauseControlSeq++;
+    if (msg.generationId !== undefined) {
+      currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
+    }
     if (isExportingWav) {
       userPausedDuringExport = true;
       resumeRequestedDuringExport = false;
@@ -1462,11 +1533,17 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
     return;
   }
   if (msg.type === "resume") {
+    lastControlPaused = false;
+    pauseControlSeq++;
+    if (msg.generationId !== undefined) {
+      currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
+    }
     if (isExportingWav) {
       resumeRequestedDuringExport = true;
       userPausedDuringExport = false;
       return;
     }
+    cancelSpeculativePrebuffer(false);
     pauseLookaheadRemaining = 0;
     isPaused = false;
     wakePauseWaiter();
@@ -1493,6 +1570,7 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
     cancelSpeculativePrebuffer(true);
   } else if (msg.type === "stop-for-edit") {
     isPaused = true;
+    lastControlPaused = true;
     pauseLookaheadRemaining = 0;
     pauseControlSeq++;
     cancelSpeculativePrebuffer(true);

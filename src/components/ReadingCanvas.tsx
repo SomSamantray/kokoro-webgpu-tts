@@ -20,6 +20,7 @@ interface ReadingCanvasProps {
   activeClauseId: number | null;
   isPlaying: boolean;
   isBufferingSpeech?: boolean;
+  audioBlocked?: boolean;
   onTextChange: (nextText: string) => void;
   onModeChange: (nextMode: CanvasMode) => void;
   onParagraphJump: (paragraphIndex: number) => void;
@@ -36,6 +37,7 @@ export function ReadingCanvas({
   activeClauseId,
   isPlaying,
   isBufferingSpeech = false,
+  audioBlocked = false,
   onTextChange,
   onModeChange,
   onParagraphJump,
@@ -215,7 +217,9 @@ export function ReadingCanvas({
               data-testid="listen-status-banner"
               className="flex items-center gap-1.5 text-xs font-medium text-[#717171]"
             >
-              {isBufferingSpeech ? (
+              {audioBlocked && isPlaying ? (
+                "Tap to enable audio playback — audio is ready."
+              ) : isBufferingSpeech ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C] motion-reduce:animate-none" aria-hidden="true" />
                   Preparing speech — click any paragraph to switch, or cancel anytime.
@@ -264,7 +268,9 @@ export function ReadingCanvas({
                           className={
                             isBufferingSpeech
                               ? "rounded-md border border-[#FF385C]/50 bg-[#FFF8F9] px-1 py-0.5 text-[#222222] animate-pulse motion-reduce:animate-none"
-                              : "rounded-md bg-[#FFE8EC] px-1 py-0.5 font-medium text-[#111111]"
+                              : audioBlocked && isPlaying
+                                ? "rounded-md border border-[#FF385C]/50 bg-[#FFF8F9] px-1 py-0.5 text-[#222222]"
+                                : "rounded-md bg-[#FFE8EC] px-1 py-0.5 font-medium text-[#111111]"
                           }
                         >
                           {highlighted}

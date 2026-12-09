@@ -113,7 +113,10 @@ export function StickyActionCard(props: ActionCardProps) {
         >
           <div className="mb-2 flex items-center justify-between text-xs">
             <span className="inline-flex items-center gap-1.5 font-medium text-[#222222]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C]" aria-hidden="true" />
+              <Loader2
+                className="h-3.5 w-3.5 animate-spin text-[#FF385C] motion-reduce:animate-none"
+                aria-hidden="true"
+              />
               {progress.phase}…
             </span>
             <span className="font-semibold text-[#222222] tabular-nums">
@@ -312,7 +315,20 @@ export function StickyActionCard(props: ActionCardProps) {
             aria-label="Listening progress"
             aria-valuemin={0}
             aria-valuemax={Math.max(1, props.totalClauses)}
-            aria-valuenow={props.isBufferingSpeech ? 0 : Math.max(0, props.activeClauseIndex + 1)}
+            aria-valuenow={
+              props.isBufferingSpeech || (props.audioBlocked && props.isPlaying)
+                ? 0
+                : Math.max(0, props.activeClauseIndex + 1)
+            }
+            aria-valuetext={
+              props.isBufferingSpeech
+                ? "Preparing speech"
+                : props.audioBlocked && props.isPlaying
+                  ? "Audio waiting for tap"
+                  : props.totalClauses > 0
+                    ? `Sentence ${Math.max(0, props.activeClauseIndex + 1)} of ${props.totalClauses}`
+                    : "Ready to speak"
+            }
             onPointerDown={(e) => {
               if (props.totalClauses <= 0) return;
               const rect = e.currentTarget.getBoundingClientRect();
@@ -374,7 +390,9 @@ export function StickyActionCard(props: ActionCardProps) {
           </div>
           <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#717171] tabular-nums">
             <span data-testid="progress-status-label" className="inline-flex items-center gap-1.5">
-              {props.isBufferingSpeech ? (
+              {props.audioBlocked && props.isPlaying ? (
+                <span className="font-medium text-[#222222]">Tap to enable audio playback</span>
+              ) : props.isBufferingSpeech ? (
                 <>
                   <Loader2
                     className="h-3 w-3 animate-spin text-[#FF385C] motion-reduce:animate-none"
@@ -409,7 +427,7 @@ export function StickyActionCard(props: ActionCardProps) {
           >
             {props.isExporting ? (
               <>
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 {props.isPreparingExport
                   ? `${props.loadProgress?.phase ?? "Preparing studio voice"} (${props.loadProgress?.percent ?? 6}%)…`
                   : props.exportProgress

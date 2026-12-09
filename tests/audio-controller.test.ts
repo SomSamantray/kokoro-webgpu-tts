@@ -457,6 +457,20 @@ describe("AudioStreamController (universal native-rate gapless playback & iOS un
     expect(ctrl.isAudible).toBe(false);
     expect(audibleEvents.at(-1)).toBe(false);
 
+    // Pre-buffer runway holds chunks: neither audible nor ready-buffered until runway fills
+    ctrl.setPrebufferTargetSec(6, 4);
+    ctrl.enqueueChunk(1, 3, new Float32Array(24000 * 2).fill(0.25), 24000);
+    expect(ctrl.isAudible).toBe(false);
+    expect(ctrl.hasReadyBufferedAudio).toBe(false);
+
+    // Releasing runway with suspended AudioContext: hasReadyBufferedAudio is true while resume wakes,
+    // and audioBlocked clears audible cleanly.
+    activeCtx!.state = "suspended";
+    activeCtx!.resume.mockImplementation(() => new Promise<void>(() => {}));
+    ctrl.setPrebufferTargetSec(0, 0);
+    expect(ctrl.hasReadyBufferedAudio).toBe(true);
+    expect(ctrl.isAudible).toBe(false);
+
     await ctrl.close();
   });
 });

@@ -89,7 +89,10 @@ export function MobileDock(props: ActionCardProps) {
           data-testid="mobile-load-progress"
           className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-[#FAFAFA] px-3.5 py-2 text-xs font-medium text-[#222222]"
         >
-          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#FF385C]" aria-hidden="true" />
+          <Loader2
+            className="h-4 w-4 shrink-0 animate-spin text-[#FF385C] motion-reduce:animate-none"
+            aria-hidden="true"
+          />
           <span className="min-w-0 truncate">{label}…</span>
           <span className="ml-auto shrink-0 tabular-nums">{props.loadProgress?.percent ?? 6}%</span>
           <button
@@ -148,9 +151,9 @@ export function MobileDock(props: ActionCardProps) {
   const sheetCardProps: ActionCardProps = {
     ...props,
     onPrimaryPlaybackClick: () => {
-      const willStartOrResume = !props.isPlaying;
+      const shouldCloseSheet = !props.isPlaying || props.isBufferingSpeech;
       props.onPrimaryPlaybackClick();
-      if (willStartOrResume) {
+      if (shouldCloseSheet) {
         setSheetOpen(false);
       }
     },
