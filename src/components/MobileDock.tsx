@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, Loader2, Pause, Play, SlidersHorizontal, Sparkles, Volume2, X } from "lucide-react";
+import { AlertCircle, Loader2, Pause, Play, SlidersHorizontal, Volume2, X } from "lucide-react";
 import { computePlayedPercent, StickyActionCard, type ActionCardProps } from "./StickyActionCard";
 
 export function MobileDock(props: ActionCardProps) {
@@ -45,20 +45,24 @@ export function MobileDock(props: ActionCardProps) {
   if (keyboardOpen && !sheetOpen) return null;
 
   const playedRatio = computePlayedPercent(props.activeClauseIndex, props.totalClauses);
+  const runwayPercent =
+    props.runwayBuffering.targetSec > 0
+      ? Math.min(99, Math.round((props.runwayBuffering.bufferedSec / props.runwayBuffering.targetSec) * 100))
+      : 0;
 
   const renderPrimaryAction = () => {
-    if (props.isLoadingEngine) {
+    if (props.isPreparingSpeak) {
       return (
         <div
           data-testid="mobile-load-progress"
           className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-[#FAFAFA] px-3.5 py-2 text-xs font-medium text-[#222222]"
         >
           <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#FF385C]" aria-hidden="true" />
-          <span className="min-w-0 truncate">{props.loadProgress?.phase ?? "Loading…"}</span>
-          <span className="ml-auto shrink-0 tabular-nums">{props.loadProgress?.percent ?? 0}%</span>
+          <span className="min-w-0 truncate">{props.loadProgress?.phase ?? "Preparing studio voice"}…</span>
+          <span className="ml-auto shrink-0 tabular-nums">{props.loadProgress?.percent ?? 6}%</span>
           <button
             type="button"
-            aria-label="Cancel download"
+            aria-label="Cancel"
             data-testid="mobile-cancel-load-btn"
             onClick={props.onCancelLoad}
             className="-mr-1.5 ml-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#717171] hover:bg-[#EBEBEB] hover:text-[#222222]"
@@ -69,36 +73,29 @@ export function MobileDock(props: ActionCardProps) {
       );
     }
 
-    if (!props.engineLoaded) {
-      return (
-        <button
-          type="button"
-          data-testid="mobile-load-btn"
-          onClick={props.onLoadEngine}
-          className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3 text-sm font-semibold text-white"
-        >
-          <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span className="truncate">Load (~{props.modelApproxMb} MB)</span>
-        </button>
-      );
-    }
-
     const playbackLabel = props.isPaused ? "Resume" : "Speak";
     return (
       <button
         type="button"
         data-testid="mobile-speak-btn"
-        disabled={!props.canSpeak}
+        disabled={!props.canSpeak || props.isPreparingExport}
         onClick={props.onPrimaryPlaybackClick}
         className={`flex min-w-0 flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-white disabled:opacity-40 ${
           props.isPlaying ? "bg-[#222222]" : "bg-[#FF385C]"
         }`}
       >
         {props.isPlaying ? (
-          <>
-            <Pause className="h-4 w-4 shrink-0" aria-hidden="true" />
-            Pause
-          </>
+          props.runwayBuffering.buffering ? (
+            <>
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+              <span className="truncate">Composing… {runwayPercent > 0 ? `${runwayPercent}%` : ""}</span>
+            </>
+          ) : (
+            <>
+              <Pause className="h-4 w-4 shrink-0" aria-hidden="true" />
+              Pause
+            </>
+          )
         ) : (
           <>
             <Play className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -129,7 +126,15 @@ export function MobileDock(props: ActionCardProps) {
         <div className="mb-2.5 h-1 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
           <div
             className="h-full rounded-full bg-[#222222] transition-all"
-            style={{ width: `${props.isLoadingEngine ? (props.loadProgress?.percent ?? 0) : playedRatio}%` }}
+            style={{
+              width: `${
+                props.isPreparingSpeak
+                  ? (props.loadProgress?.percent ?? 6)
+                  : props.runwayBuffering.buffering && props.isPlaying
+                    ? Math.max(12, runwayPercent)
+                    : playedRatio
+              }%`,
+            }}
           />
         </div>
 

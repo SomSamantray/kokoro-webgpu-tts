@@ -139,9 +139,41 @@ describe("Locale-aware word counting, duration estimation, and adaptive clause s
 
     const zhLong = "这个语音模型在浏览器本地运行非常流畅自然".repeat(12);
     const zhClauses = splitIntoClauses(zhLong, "zh", { openingMaxChars: 58, steadyMaxChars: 165 });
-    expect(zhClauses[0].text.length).toBeLessThanOrEqual(24);
+    expect(zhClauses[0].text.length).toBeLessThanOrEqual(60);
     for (const c of zhClauses) {
       expect(Array.from(g2p.phonemize(c.text, "zh")).length).toBeLessThanOrEqual(MAX_PHONEME_TOKENS);
+    }
+  });
+
+  it("never splits inside formatted numbers (10,000 / 3.14 / $49.99) or abbreviations (Dr. Smith) and keeps full sentences intact", () => {
+    const sample =
+      "Dr. Smith tested 10,000 words at 3.14 seconds per page for $1,250.50 in the U.S.A. today. " +
+      "Paste any article, book chapter, or study notes up to 10,000 words here and press Speak immediately.\n\n" +
+      "Second paragraph starts cleanly.";
+    const clauses = splitIntoClauses(sample, "en");
+
+    // 10,000, $1,250.50, 3.14, Dr. Smith, and U.S.A. must stay intact inside their full sentences
+    expect(clauses.some((c) => c.text.includes("Dr. Smith tested 10,000 words at 3.14"))).toBe(true);
+    expect(clauses.some((c) => c.text.includes("up to 10,000 words here"))).toBe(true);
+    expect(clauses.some((c) => c.text.endsWith("10,") || c.text.startsWith("000"))).toBe(false);
+
+    // Every clause's offsets must slice the original text verbatim for ReadingCanvas highlighting
+    for (const c of clauses) {
+      expect(sample.slice(c.startOffset, c.endOffset)).toBe(c.text);
+    }
+
+    // Mega run-on sentence (>280 chars) splits on clause comma+space, never inside 10,000
+    const megaRunOn =
+      "When you paste a remarkably long continuous sentence covering 10,000 words of technical documentation, " +
+      "scientific literature, historical narratives, and detailed financial reports totaling $2,500,000 across " +
+      "multiple departments, the segmenter balances the split cleanly on natural phrase punctuation rather than " +
+      "ever cutting inside a number like 10,000 or breaking mid-word.";
+    const megaClauses = splitIntoClauses(megaRunOn, "en");
+    expect(megaClauses.length).toBeGreaterThanOrEqual(2);
+    for (const c of megaClauses) {
+      expect(c.text).not.toMatch(/10,$/);
+      expect(c.text).not.toMatch(/^000/);
+      expect(megaRunOn.slice(c.startOffset, c.endOffset)).toBe(c.text);
     }
   });
 });

@@ -29,7 +29,7 @@ declare const __ORT_VERSION__: string | undefined;
 
 let ortEnvConfigured = false;
 
-function configureOrtEnv(): void {
+function configureOrtEnv(profile: DeviceCapabilityProfile): void {
   if (ortEnvConfigured) return;
   const origin =
     typeof self !== "undefined" && self.location?.origin && self.location.origin !== "null"
@@ -40,7 +40,9 @@ function configureOrtEnv(): void {
   ort.env.wasm.proxy = false;
   const isolated = typeof self !== "undefined" && Boolean((self as { crossOriginIsolated?: boolean }).crossOriginIsolated);
   const cores = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 1;
-  ort.env.wasm.numThreads = isolated ? Math.min(4, cores) : 1;
+  // Cap mobile threads at 2 to balance 2x+ speedup against Android/iOS tab memory ceilings.
+  const maxThreads = profile.isMobile ? 2 : 4;
+  ort.env.wasm.numThreads = isolated ? Math.min(maxThreads, cores) : 1;
   ortEnvConfigured = true;
 }
 
@@ -67,7 +69,7 @@ export class KokoroOnnxEngine {
     profile: DeviceCapabilityProfile,
     executionProviders: ("webgpu" | "wasm")[]
   ): Promise<KokoroOnnxEngine> {
-    configureOrtEnv();
+    configureOrtEnv(profile);
     const wantsWebGpu = executionProviders.includes("webgpu") && profile.tier !== "wasm-simd";
     const allowsWasm = executionProviders.includes("wasm");
 

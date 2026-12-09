@@ -33,8 +33,8 @@ export async function probeDeviceCapabilities(
     isIPadDesktopUa ||
     (touchPoints > 1 && deviceMem <= 4);
 
-  const openingMaxChars = isMobile ? 48 : 58;
-  const steadyMaxChars = isMobile ? 115 : 165;
+  const openingMaxChars = isMobile ? 160 : 200;
+  const steadyMaxChars = isMobile ? 220 : 280;
   const maxFrames = isMobile ? 1000 : 1600;
   const lookaheadClauses = isMobile ? 2 : 4;
 

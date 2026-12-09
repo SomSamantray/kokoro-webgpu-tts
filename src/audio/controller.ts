@@ -5,8 +5,15 @@ export interface AudioProgressSnapshot {
   drained: boolean;
 }
 
+export interface AudioBufferingState {
+  buffering: boolean;
+  bufferedSec: number;
+  targetSec: number;
+}
+
 export interface AudioControllerCallbacks {
   onProgress: (snap: AudioProgressSnapshot) => void;
+  onBufferingChange?: (state: AudioBufferingState) => void;
   onThrottleChange?: (throttled: boolean) => void;
   onBlockedChange?: (blocked: boolean) => void;
   onError?: (message: string) => void;
@@ -111,6 +118,11 @@ export class AudioStreamController {
   private closed = false;
   private throttled = false;
   private audioBlocked = false;
+  private synthesisComplete = false;
+  private preparingRunway = false;
+  private prebufferTargetSec = 0;
+  private rebufferOnUnderrunSec = 0;
+  private lastBufferingReported = false;
   private resumeInFlightCount = 0;
   private suspendInFlightCount = 0;
   private blockedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -132,9 +144,74 @@ export class AudioStreamController {
   }
 
   setMobileBudget(isMobile: boolean): void {
-    this.highWaterSec = isMobile ? 15 : 30;
+    this.highWaterSec = isMobile ? 16 : 30;
     this.lowWaterSec = isMobile ? 8 : 15;
+    if (this.prebufferTargetSec > this.highWaterSec - 2) {
+      this.prebufferTargetSec = Math.max(0, this.highWaterSec - 2);
+    }
     this.updateThrottle();
+  }
+
+  /**
+   * Configures the adaptive pre-buffer runway before audio begins (and optional
+   * mini-runway on mid-document underrun). Always clamped strictly below highWaterSec
+   * to prevent any deadlock with worker backpressure throttling.
+   */
+  setPrebufferTargetSec(targetSec: number, rebufferSec = 0): void {
+    const safeCap = Math.max(0, this.highWaterSec - 2);
+    const clampedTarget = Math.max(0, Math.min(safeCap, targetSec));
+    const clampedRebuffer = Math.max(0, Math.min(safeCap, rebufferSec));
+    this.prebufferTargetSec = clampedTarget;
+    this.rebufferOnUnderrunSec = clampedRebuffer;
+
+    if (this.synthesisComplete || clampedTarget <= 0 || this.bufferedSeconds >= clampedTarget) {
+      if (this.preparingRunway) {
+        this.preparingRunway = false;
+        this.emitBufferingState(false);
+        this.pumpSchedule();
+        this.ensureProgressTimer();
+      }
+      return;
+    }
+
+    if (this.activeNodes.length === 0) {
+      this.preparingRunway = true;
+      this.setThrottled(false);
+      this.emitBufferingState(true);
+    }
+  }
+
+  markSynthesisComplete(): void {
+    this.synthesisComplete = true;
+    if (this.preparingRunway) {
+      this.preparingRunway = false;
+      this.emitBufferingState(false);
+    }
+    if (!this.paused && !this.closed && this.pendingChunks.length > 0) {
+      const ctx = this.ensureContext();
+      if (ctx && (ctx.state as string) === "running") {
+        this.pumpSchedule();
+        this.ensureProgressTimer();
+      } else if (ctx) {
+        if (this.resumeInFlightCount === 0) {
+          this.resumeContext(ctx);
+        }
+        this.scheduleBlockedCheck();
+      }
+    }
+  }
+
+  private emitBufferingState(force: boolean): void {
+    const buffering = this.preparingRunway && !this.paused && !this.synthesisComplete;
+    if (!force && buffering === this.lastBufferingReported && !buffering) {
+      return;
+    }
+    this.lastBufferingReported = buffering;
+    this.callbacks.onBufferingChange?.({
+      buffering,
+      bufferedSec: this.bufferedSeconds,
+      targetSec: this.prebufferTargetSec,
+    });
   }
 
   get isDrained(): boolean {
@@ -412,6 +489,11 @@ export class AudioStreamController {
   }
 
   private updateThrottle(): void {
+    if (this.preparingRunway) {
+      // Never throttle worker while waiting for the pre-buffer runway to fill.
+      if (this.throttled) this.setThrottled(false);
+      return;
+    }
     const sec = this.bufferedSeconds;
     if (!this.throttled && sec >= this.highWaterSec) {
       this.setThrottled(true);
@@ -459,6 +541,14 @@ export class AudioStreamController {
   private pumpSchedule(): void {
     if (this.closed || this.paused || !this.ctx || (this.ctx.state as string) !== "running") {
       return;
+    }
+    if (this.preparingRunway && !this.synthesisComplete) {
+      if (this.bufferedSeconds < this.prebufferTargetSec) {
+        this.emitBufferingState(true);
+        return;
+      }
+      this.preparingRunway = false;
+      this.emitBufferingState(false);
     }
     const ctx = this.ctx;
 
@@ -516,6 +606,23 @@ export class AudioStreamController {
           // Ignore disconnect errors on already-detached nodes.
         }
         this.playedSamples += entry.sampleCount;
+        // On mid-document underrun while synthesis is still running, keep AudioContext
+        // running (never suspend on iOS!) and smoothly refill a mini-runway instead of stuttering.
+        if (
+          this.activeNodes.length === 0 &&
+          this.pendingChunks.length === 0 &&
+          !this.synthesisComplete &&
+          !this.paused &&
+          this.rebufferOnUnderrunSec > 0
+        ) {
+          this.preparingRunway = true;
+          this.prebufferTargetSec = Math.min(
+            this.rebufferOnUnderrunSec,
+            Math.max(0, this.highWaterSec - 2)
+          );
+          this.nextStartTime = 0;
+          this.emitBufferingState(true);
+        }
         this.updateThrottle();
         this.pumpSchedule();
         this.emitProgress(true);
@@ -616,9 +723,14 @@ export class AudioStreamController {
     this.stopProgressTimer();
     this.detachActiveNodes();
     this.pendingChunks = [];
+    this.synthesisComplete = false;
+    this.preparingRunway = false;
+    this.prebufferTargetSec = 0;
+    this.rebufferOnUnderrunSec = 0;
     this.activeClauseId = -1;
     this.lastReportedClauseId = -1;
     this.lastReportedDrained = true;
+    this.emitBufferingState(false);
     this.setAudioBlocked(false);
     this.setThrottled(false);
   }
