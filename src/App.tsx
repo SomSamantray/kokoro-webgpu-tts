@@ -93,6 +93,7 @@ export function App() {
   const isLoadingRef = useRef<boolean>(false);
   const engineLoadedRef = useRef<boolean>(false);
   const readyProbeDoneRef = useRef<boolean>(false);
+  const silentWarmupAllowedRef = useRef<boolean>(true);
   const loadModeRef = useRef<LoadMode>("idle");
   const lastActiveActionRef = useRef<"speak" | "export">("speak");
   const pendingStartParagraphRef = useRef<number | undefined>(undefined);
@@ -123,8 +124,6 @@ export function App() {
   latestSpeedRef.current = speed;
   latestCanSpeakRef.current = canSpeak;
   latestOpfsPersistentRef.current = opfsPersistent;
-  engineLoadedRef.current = engineLoaded;
-  loadModeRef.current = loadMode;
 
   const updateLoadMode = useCallback((next: LoadMode) => {
     loadModeRef.current = next;
@@ -133,6 +132,9 @@ export function App() {
 
   const clearReadyDownload = useCallback(() => {
     exportGenRef.current++;
+    if (loadModeRef.current === "active-export") {
+      updateLoadMode("silent");
+    }
     if (readyDownloadUrlRef.current) {
       URL.revokeObjectURL(readyDownloadUrlRef.current);
       readyDownloadUrlRef.current = null;
@@ -141,7 +143,7 @@ export function App() {
     setIsExporting(false);
     setExportProgress(null);
     setExportError(null);
-  }, []);
+  }, [updateLoadMode]);
 
   const postToWorker = useCallback((msg: WorkerInboundMessage) => {
     workerRef.current?.postMessage(msg);
@@ -185,7 +187,15 @@ export function App() {
   );
 
   const maybeWarmupSilently = useCallback(() => {
-    if (!readyProbeDoneRef.current || engineLoadedRef.current || isLoadingRef.current) return;
+    if (
+      !silentWarmupAllowedRef.current ||
+      !readyProbeDoneRef.current ||
+      engineLoadedRef.current ||
+      isLoadingRef.current
+    ) {
+      return;
+    }
+    silentWarmupAllowedRef.current = false;
     startOrPromoteEngineLoad("silent");
   }, [startOrPromoteEngineLoad]);
 
@@ -248,10 +258,11 @@ export function App() {
     };
 
     worker.onerror = (ev) => {
-      handleWorkerFault(ev.message || "Studio voice encountered an unexpected error.");
+      console.error("[KokoroApp] Worker error:", ev.message);
+      handleWorkerFault("Studio voice paused unexpectedly. Tap Speak to try again.");
     };
     worker.onmessageerror = () => {
-      handleWorkerFault("Studio voice encountered a communication error.");
+      handleWorkerFault("Studio voice encountered a communication issue. Tap Speak to try again.");
     };
 
     worker.onmessage = (event: MessageEvent<WorkerOutboundMessage>) => {
@@ -280,6 +291,7 @@ export function App() {
           break;
         }
         case "load-progress":
+          if (!isLoadingRef.current) break;
           setLoadProgress((prev) =>
             prev && prev.phase === msg.phase && prev.percent === msg.percent
               ? prev
@@ -354,6 +366,7 @@ export function App() {
         case "load-error": {
           const failedMode = loadModeRef.current;
           isLoadingRef.current = false;
+          silentWarmupAllowedRef.current = false;
           loadModeRef.current = "idle";
           pendingStartParagraphRef.current = undefined;
           setLoadMode("idle");
@@ -367,8 +380,9 @@ export function App() {
             break;
           }
 
-          // Swallow silent background warmup failures quietly; explicit Speak/Download will surface if needed.
-          if (failedMode === "silent") {
+          // Swallow silent background warmup failures and stale post-cancel errors quietly;
+          // explicit Speak/Download will surface if needed.
+          if (failedMode === "silent" || failedMode === "idle") {
             break;
           }
 
@@ -411,6 +425,7 @@ export function App() {
           audio.enqueueChunk(msg.generationId, msg.clauseId, msg.samples, msg.sampleRate);
           break;
         case "audio-flush":
+          if (msg.generationId < playbackGenRef.current) break;
           audio.flush(msg.generationId);
           break;
         case "clause-synthesized":
@@ -514,6 +529,8 @@ export function App() {
 
   const handleCancelLoad = useCallback(() => {
     isLoadingRef.current = false;
+    silentWarmupAllowedRef.current = false;
+    lastActiveActionRef.current = "speak";
     pendingStartParagraphRef.current = undefined;
     updateLoadMode("idle");
     postToWorker({ type: "cancel-load" });
@@ -596,6 +613,7 @@ export function App() {
   const handleTextChange = useCallback(
     (nextText: string) => {
       setText(nextText);
+      pendingStartParagraphRef.current = undefined;
       clearReadyDownload();
       maybeWarmupSilently();
       if (hasSpokenCurrentText) {
@@ -690,6 +708,7 @@ export function App() {
       const genId = ++playbackGenRef.current;
 
       clearReadyDownload();
+      pendingStartParagraphRef.current = undefined;
       synthesisCompleteRef.current = false;
       setLanguage(nextLang);
       setVoiceId(nextVoiceId);

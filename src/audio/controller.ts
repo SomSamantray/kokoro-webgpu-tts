@@ -139,7 +139,7 @@ export class AudioStreamController {
   constructor(callbacks: AudioControllerCallbacks, options?: { isMobile?: boolean }) {
     this.callbacks = callbacks;
     const isMobile = options?.isMobile ?? isIOSWebKit();
-    this.highWaterSec = isMobile ? 15 : 30;
+    this.highWaterSec = isMobile ? 16 : 30;
     this.lowWaterSec = isMobile ? 8 : 15;
   }
 
@@ -279,7 +279,7 @@ export class AudioStreamController {
       window.AudioContext ??
       (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) {
-      this.callbacks.onError?.("Web Audio API is unavailable in this browser.");
+      this.callbacks.onError?.("Audio playback is not supported in this browser.");
       return null;
     }
     try {
@@ -291,9 +291,8 @@ export class AudioStreamController {
       this.nextStartTime = 0;
       return ctx;
     } catch (err) {
-      this.callbacks.onError?.(
-        err instanceof Error ? err.message : "Failed to initialize audio output."
-      );
+      console.error("[AudioStreamController] Failed to initialize AudioContext:", err);
+      this.callbacks.onError?.("Unable to start audio playback on this device. Tap Speak to try again.");
       return null;
     }
   }
@@ -586,9 +585,8 @@ export class AudioStreamController {
         } catch {
           // Ignore disconnect errors.
         }
-        this.callbacks.onError?.(
-          err instanceof Error ? err.message : "Failed to schedule audio playback."
-        );
+        console.error("[AudioStreamController] Failed to schedule audio playback:", err);
+        this.callbacks.onError?.("Audio playback was interrupted. Tap Speak to continue.");
         break;
       }
 
@@ -710,6 +708,7 @@ export class AudioStreamController {
     this.paused = true;
     this.suspendRequested = true;
     this.setAudioBlocked(false);
+    this.emitBufferingState(false);
     this.stopProgressTimer();
     if (this.ctx && (this.ctx.state as string) === "running" && this.suspendInFlightCount === 0) {
       this.suspendContext(this.ctx);

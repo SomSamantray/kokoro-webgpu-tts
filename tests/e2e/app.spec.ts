@@ -304,11 +304,12 @@ test.describe("Kokoro-82M WebGPU TTS — Fluid Studio Playback & End-to-End Flow
     const crossOriginIsolated = await page.evaluate(() => self.crossOriginIsolated);
     expect(crossOriginIsolated).toBe(true);
 
-    // Premium single-click Speak UX: no "Load local voice engine", no "Downloading", no MB jargon!
+    // Premium single-click Speak UX: no "Load local voice engine", no "Downloading", no MB/WebGPU jargon!
     await expect(page.getByTestId("speak-btn")).toBeVisible();
     await expect(page.getByTestId("speak-btn")).toContainText("Speak");
+    await expect(page.getByTestId("execution-footer")).toContainText("Private · On-Device");
     const initialBodyText = await page.locator("body").innerText();
-    expect(initialBodyText).not.toMatch(/Downloading|326 MB|92 MB|Load local voice engine/i);
+    expect(initialBodyText).not.toMatch(/Downloading|326 MB|92 MB|Load local voice engine|WebGPU|Local CPU fallback/i);
     expect(modelRequests).toHaveLength(0);
 
     // AudioContext must NOT be created before a user gesture
@@ -325,9 +326,8 @@ test.describe("Kokoro-82M WebGPU TTS — Fluid Studio Playback & End-to-End Flow
     await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
     expect(modelRequests.length).toBeGreaterThanOrEqual(1);
 
-    // Verify "10,000 words" in starter text was NOT split across clauses
-    const para0Text = await page.getByTestId("paragraph-0").innerText();
-    expect(para0Text).toContain("10,000 words");
+    // Verify "10,000 words" in starter text is spoken intact inside active-clause (never split into "10," / "000")
+    await expect(page.getByTestId("active-clause")).toContainText("10,000 words", { timeout: 15_000 });
 
     // Wait for real speech AudioBuffer scheduled onto native Web Audio
     await expect
@@ -408,11 +408,12 @@ test.describe("Kokoro-82M WebGPU TTS — Fluid Studio Playback & End-to-End Flow
     await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.getByTestId("text-editor")).toBeVisible();
 
-    // Warm reload hydrates silently from OPFS with ZERO new .onnx network downloads and keeps Speak visible!
+    // Warm reload hydrates silently from OPFS and speaks immediately with ZERO new .onnx network downloads!
     const requestsBeforeReload = modelRequests.length;
     await page.reload();
-    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
-    await page.waitForTimeout(1000);
+    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 30_000 });
+    await page.getByTestId("speak-btn").click();
+    await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
     expect(modelRequests.length).toBe(requestsBeforeReload);
     expect(pageErrors).toEqual([]);
   });
@@ -509,7 +510,8 @@ test.describe("Kokoro-82M WebGPU TTS — Fluid Studio Playback & End-to-End Flow
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto("/");
       expect(await page.evaluate(() => self.crossOriginIsolated)).toBe(true);
-      await expect(page.getByTestId("execution-footer")).toContainText("Local CPU fallback");
+      await expect(page.getByTestId("execution-footer")).toContainText("Private · On-Device");
+      expect(await page.locator("body").innerText()).not.toMatch(/Local CPU fallback|WebGPU|Downloading/i);
 
       await page.getByTestId("text-editor").fill("Local CPU fallback speaks clearly without a GPU.");
       const dlPromise = page.waitForEvent("download", { timeout: 60_000 });
@@ -616,9 +618,11 @@ test.describe("Kokoro-82M WebGPU TTS — Fluid Studio Playback & End-to-End Flow
 
     try {
       let blockNetwork = true;
+      let abortedOfflineRequests = 0;
       await installWebAudioSpy(page);
       await page.route(`${HF_PREFIX}**`, async (route) => {
         if (blockNetwork) {
+          abortedOfflineRequests++;
           await route.abort("internetdisconnected");
           return;
         }
@@ -643,15 +647,20 @@ test.describe("Kokoro-82M WebGPU TTS — Fluid Studio Playback & End-to-End Flow
       await page.goto("/");
       await expect(page.getByTestId("mobile-bottom-bar")).toBeVisible();
       await expect(page.getByTestId("mobile-speak-btn")).toContainText("Speak");
-      expect(await page.locator("body").innerText()).not.toMatch(/Downloading|92 MB|326 MB|Load \(/i);
+      expect(await page.locator("body").innerText()).not.toMatch(
+        /Downloading|92 MB|326 MB|Load \(|WebGPU|Local CPU fallback/i
+      );
 
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
       expect(overflow).toBe(false);
 
-      // Edit text while offline -> silent warmup swallows failure without popping unsolicited error
+      // Edit text while offline -> silent warmup attempts once, aborts, swallows error, and does NOT re-fire on further edits
       await page.getByTestId("text-editor").fill("Mobile Safari and Chrome play smooth continuous speech.");
-      await page.waitForTimeout(400);
+      await expect.poll(() => abortedOfflineRequests, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+      const abortsAfterFirstEdit = abortedOfflineRequests;
+      await page.getByTestId("text-editor").fill("Mobile Safari and Chrome play smooth continuous speech!");
       await expect(page.getByTestId("mobile-inline-error")).toHaveCount(0);
+      expect(abortedOfflineRequests).toBe(abortsAfterFirstEdit);
 
       // Tapping Speak while offline shows friendly error + Retry in the mobile bottom bar
       await page.getByTestId("mobile-speak-btn").click();

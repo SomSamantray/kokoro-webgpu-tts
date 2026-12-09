@@ -29,7 +29,7 @@ export function polishClausePcm(
   speed = 1.0,
   isFinalClause = false
 ): PolishedPcmResult {
-  if (pcm.length === 0) {
+  if (pcm.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) {
     return { pcm, speechDurationSec: 0 };
   }
 
@@ -75,7 +75,8 @@ export function polishClausePcm(
   const speechDurationSec = trimmedLen / sampleRate;
 
   const clampedSpeed = Math.max(0.5, Math.min(2.0, speed));
-  const pauseMs = isFinalClause ? 0 : Math.round(BREATH_PAUSE_MS[breakKind] / clampedSpeed);
+  const basePauseMs = BREATH_PAUSE_MS[breakKind] ?? BREATH_PAUSE_MS.sentence;
+  const pauseMs = isFinalClause ? 0 : Math.round(basePauseMs / clampedSpeed);
   const padSamples = Math.round((sampleRate * pauseMs) / 1000);
 
   const out = new Float32Array(trimmedLen + padSamples);

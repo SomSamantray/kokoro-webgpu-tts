@@ -458,7 +458,7 @@ export function StickyActionCard(props: ActionCardProps) {
         <div className="flex items-center justify-between text-xs text-[#717171]">
           <span data-testid="execution-footer" className="inline-flex items-center gap-1.5">
             <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
-            {props.profile?.footerLabel ?? "Private · On-Device"}
+            Private · On-Device
           </span>
           <button
             type="button"

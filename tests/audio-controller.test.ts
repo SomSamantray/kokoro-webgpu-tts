@@ -365,6 +365,10 @@ describe("AudioStreamController (universal native-rate gapless playback & iOS un
     // Final short 2s chunk arrives + markSynthesisComplete() releases mini-runway immediately
     ctrl.enqueueChunk(1, 2, new Float32Array(24000 * 2).fill(0.25), 24000);
     expect(activeCtx!.createdSources.length).toBe(3); // still waiting for 5s mini-runway
+    ctrl.pause();
+    expect(bufferingStates.at(-1)?.buffering).toBe(false);
+    ctrl.resume();
+    await Promise.resolve();
     ctrl.markSynthesisComplete();
     expect(bufferingStates.at(-1)?.buffering).toBe(false);
     expect(activeCtx!.createdSources.length).toBe(4); // immediately scheduled!
@@ -390,8 +394,9 @@ describe("AudioStreamController (universal native-rate gapless playback & iOS un
     // Dead air trimmed significantly compared to original 800ms
     expect(sentence1x.speechDurationSec).toBeLessThan(0.35);
     expect(sentence1x.speechDurationSec).toBeGreaterThan(0.2);
-    // Raised-cosine fade guarantees click-free zero start endpoint
+    // Raised-cosine fade guarantees click-free zero start AND end endpoints
     expect(Math.abs(sentence1x.pcm[0])).toBeLessThan(1e-6);
+    expect(Math.abs(finalClause.pcm[finalClause.pcm.length - 1])).toBeLessThan(1e-6);
     // Paragraph pause > sentence pause > faster speed pause > final clause (0 pad)
     expect(para1x.pcm.length).toBeGreaterThan(sentence1x.pcm.length);
     expect(sentence1x.pcm.length).toBeGreaterThan(sentence2x.pcm.length);

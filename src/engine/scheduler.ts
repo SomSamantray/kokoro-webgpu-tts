@@ -35,6 +35,7 @@ export class ClausePriorityScheduler {
 
   invalidateRecording(preserveCursor = true, startClauseIndex?: number): number {
     this.cachedIds.clear();
+    this.emaRtf = null;
     this.generationId++;
     const requested = startClauseIndex !== undefined ? startClauseIndex : this.cursorIndex;
     const start = preserveCursor

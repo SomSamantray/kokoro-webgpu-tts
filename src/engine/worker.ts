@@ -166,14 +166,23 @@ function post(msg: WorkerOutboundMessage): void {
   ctx.postMessage(msg);
 }
 
+function toFriendlyRuntimeError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/network|fetch|offline|HTTP|timeout|download|voice/i.test(raw)) {
+    return "Couldn't reach the studio voice right now. Check your connection and try again.";
+  }
+  return "Speech playback paused unexpectedly. Tap Speak to continue.";
+}
+
 function reportOpfsDegradedIfNeeded(): void {
   if (!opfs.isPersistent && !opfsDegradedReported) {
     opfsDegradedReported = true;
+    if (opfs.unavailableReason) {
+      console.warn("[KokoroWorker] Persistent storage restricted:", opfs.unavailableReason);
+    }
     post({
       type: "opfs-degraded",
-      reason:
-        opfs.unavailableReason ??
-        "Browser storage became unavailable; live streaming continues without full-file download.",
+      reason: "Private browsing restricts file saving; live playback continues normally.",
     });
   }
 }
@@ -195,10 +204,11 @@ function scheduleSynthesisLoop(playbackGen: number): void {
     try {
       await runSynthesisLoop(token, playbackGen);
     } catch (err) {
+      console.error("[KokoroWorker] Synthesis loop error:", err);
       post({ type: "audio-flush", generationId: playbackGen });
       post({
         type: "synthesis-error",
-        message: err instanceof Error ? err.message : String(err),
+        message: toFriendlyRuntimeError(err),
       });
     } finally {
       if (runningLoopToken === token) {
@@ -630,19 +640,38 @@ async function synthesizePolishedClause(
   primaryLang: PrimaryLanguage,
   breakKind: ClauseBreakKind,
   isFinalClause: boolean,
-  depth = 0
+  depth = 0,
+  shouldCancel?: () => boolean
 ): Promise<SynthesizedClauseOutput | null> {
-  if (!engine || !activeVoicePack) return null;
+  if (!engine || !activeVoicePack || shouldCancel?.()) return null;
 
-  const { phonemes, tokenIds } = g2p.tokenize(text, langCode);
+  const { tokenIds } = g2p.tokenize(text, langCode);
   if (tokenIds.length <= 2) return null;
 
-  if (phonemes.length > MAX_SAFE_PHONEME_CHARS && depth < 4) {
+  if (tokenIds.length - 2 > MAX_SAFE_PHONEME_CHARS && depth < 4) {
     const split = splitTextOnSafeBoundary(text, primaryLang);
     if (split) {
       const [leftText, rightText] = split;
-      const left = await synthesizePolishedClause(leftText, langCode, primaryLang, "clause", false, depth + 1);
-      const right = await synthesizePolishedClause(rightText, langCode, primaryLang, breakKind, isFinalClause, depth + 1);
+      const left = await synthesizePolishedClause(
+        leftText,
+        langCode,
+        primaryLang,
+        "clause",
+        false,
+        depth + 1,
+        shouldCancel
+      );
+      if (shouldCancel?.()) return null;
+      const right = await synthesizePolishedClause(
+        rightText,
+        langCode,
+        primaryLang,
+        breakKind,
+        isFinalClause,
+        depth + 1,
+        shouldCancel
+      );
+      if (shouldCancel?.()) return null;
       if (!left) return right;
       if (!right) return left;
       const merged = new Float32Array(left.pcm.length + right.pcm.length);
@@ -658,7 +687,9 @@ async function synthesizePolishedClause(
     }
   }
 
+  if (shouldCancel?.()) return null;
   const raw = await engine.synthesizeTokens(tokenIds, activeVoicePack, activeSpeed);
+  if (shouldCancel?.()) return null;
   const polished = polishClausePcm(raw.pcm, raw.sampleRate, breakKind, activeSpeed, isFinalClause);
   return {
     pcm: polished.pcm,
@@ -720,7 +751,9 @@ async function runSynthesisLoop(loopToken: number, playbackGen: number): Promise
       langCode,
       primaryLang,
       clause.breakKind ?? "sentence",
-      isFinalClause
+      isFinalClause,
+      0,
+      () => loopToken !== currentLoopToken
     );
     if (loopToken !== currentLoopToken) break;
 
@@ -821,7 +854,7 @@ async function handleExportWav(msg: {
     post({
       type: "export-error",
       exportId: msg.exportId,
-      message: "Load the voice engine before downloading audio.",
+      message: "Studio voice is still preparing. Please try again in a moment.",
     });
     return;
   }
@@ -829,7 +862,7 @@ async function handleExportWav(msg: {
     post({
       type: "export-error",
       exportId: msg.exportId,
-      message: opfs.unavailableReason ?? "Download unavailable when browser disk storage is restricted.",
+      message: "Saving audio files isn't supported in private browsing windows. Live playback works normally.",
     });
     return;
   }
@@ -1125,9 +1158,10 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
     .catch(() => {})
     .then(() => processQueuedMessage(msg, enqueuedGen, enqueuedPauseSeq))
     .catch((err) => {
+      console.error("[KokoroWorker] Message handler error:", err);
       post({
         type: "synthesis-error",
-        message: err instanceof Error ? err.message : String(err),
+        message: toFriendlyRuntimeError(err),
       });
     });
 };
