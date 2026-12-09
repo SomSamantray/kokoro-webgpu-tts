@@ -37,13 +37,21 @@ export type WorkerInboundMessage =
       voiceId: string;
       speed: number;
       startClauseIndex?: number;
+      resumePlayback: boolean;
       generationId: number;
     }
   | { type: "pause" }
   | { type: "resume" }
   | { type: "synthesis-throttle"; paused: boolean }
   | { type: "stop-for-edit"; invalidateAudio: boolean; generationId?: number }
-  | { type: "export-wav"; text?: string; language?: PrimaryLanguage; voiceId?: string; speed?: number };
+  | {
+      type: "export-wav";
+      exportId: number;
+      text?: string;
+      language?: PrimaryLanguage;
+      voiceId?: string;
+      speed?: number;
+    };
 
 export type WorkerOutboundMessage =
   | {
@@ -85,9 +93,9 @@ export type WorkerOutboundMessage =
       backendUsed: ExecutionTier;
     }
   | { type: "playback-complete"; generationId: number }
-  | { type: "export-progress"; completed: number; total: number }
-  | { type: "export-ready"; blob: Blob; filename: string }
-  | { type: "export-error"; message: string };
+  | { type: "export-progress"; exportId: number; completed: number; total: number }
+  | { type: "export-ready"; exportId: number; blob: Blob; filename: string }
+  | { type: "export-error"; exportId: number; message: string };
 
 const ctx: DedicatedWorkerGlobalScope = self as unknown as DedicatedWorkerGlobalScope;
 
@@ -109,9 +117,12 @@ let scheduler: ClausePriorityScheduler | null = null;
 let initPromise: Promise<void> | null = null;
 let loadAbort: AbortController | null = null;
 let currentLoadGeneration = 0;
+let canceledLoadGen = -1;
 let switchAbort: AbortController | null = null;
 let currentSwitchGeneration = 0;
 let isPaused = true;
+let pauseControlSeq = 0;
+let activeMutationCount = 0;
 let isThrottled = false;
 let isExportingWav = false;
 let userPausedDuringExport = false;
@@ -472,8 +483,9 @@ async function handleLoadEngine(
   await stopActiveSynthesisLoop();
   post({ type: "audio-flush", generationId: currentPlaybackGen });
   if (engine) {
-    await engine.destroy();
+    const oldEngine = engine;
     engine = null;
+    await oldEngine.destroy();
   }
   if (loadGen !== currentLoadGeneration) return;
 
@@ -518,7 +530,7 @@ async function handleLoadEngine(
       ...(downgradedProfile ? { profile: downgradedProfile } : {}),
     });
   } catch (err) {
-    if (signal.aborted) {
+    if (signal.aborted && canceledLoadGen === loadGen) {
       post({ type: "load-error", message: "Download canceled." });
       return;
     }
@@ -658,18 +670,24 @@ async function runSynthesisLoop(loopToken: number, playbackGen: number): Promise
 }
 
 async function handleExportWav(msg: {
+  exportId: number;
   text?: string;
   language?: PrimaryLanguage;
   voiceId?: string;
   speed?: number;
 }): Promise<void> {
   if (!engine || !activeVoicePack || !scheduler) {
-    post({ type: "export-error", message: "Load the voice engine before downloading audio." });
+    post({
+      type: "export-error",
+      exportId: msg.exportId,
+      message: "Load the voice engine before downloading audio.",
+    });
     return;
   }
   if (!opfs.isPersistent) {
     post({
       type: "export-error",
+      exportId: msg.exportId,
       message: opfs.unavailableReason ?? "Download unavailable when browser disk storage is restricted.",
     });
     return;
@@ -697,7 +715,6 @@ async function handleExportWav(msg: {
       });
       await opfs.clearActiveRecording();
       scheduler.setDocument(currentClauses);
-      post({ type: "clauses-ready", clauses: currentClauses });
     } else if (loadedVoiceId !== activeVoiceId) {
       await ensureVoicePackLoaded(activeVoiceId);
     }
@@ -705,7 +722,7 @@ async function handleExportWav(msg: {
     const missing = scheduler.missingClausesForFullExport();
     const total = currentClauses.length;
     let completed = total - missing.length;
-    post({ type: "export-progress", completed, total });
+    post({ type: "export-progress", exportId: msg.exportId, completed, total });
 
     const voiceMeta = getVoiceById(activeVoiceId);
     for (const clause of missing) {
@@ -722,16 +739,20 @@ async function handleExportWav(msg: {
       }
       scheduler.markCached(clause.clauseId);
       completed++;
-      post({ type: "export-progress", completed, total });
+      post({ type: "export-progress", exportId: msg.exportId, completed, total });
     }
 
     const orderedIds = currentClauses.map((c) => c.clauseId);
     const { parts, totalBytes } = await opfs.getOrderedClauseParts(orderedIds);
     const blob = assembleWavBlob(parts, totalBytes, KOKORO_SAMPLE_RATE);
     const filename = `kokoro-${activeLanguage}-${activeVoiceId}.wav`;
-    post({ type: "export-ready", blob, filename });
+    post({ type: "export-ready", exportId: msg.exportId, blob, filename });
   } catch (err) {
-    post({ type: "export-error", message: err instanceof Error ? err.message : String(err) });
+    post({
+      type: "export-error",
+      exportId: msg.exportId,
+      message: err instanceof Error ? err.message : String(err),
+    });
   } finally {
     isExportingWav = false;
     const shouldResume = (wasPlaying && !userPausedDuringExport) || resumeRequestedDuringExport;
@@ -746,121 +767,147 @@ async function handleExportWav(msg: {
 
 async function processQueuedMessage(
   msg: WorkerInboundMessage,
-  enqueuedGen?: number
+  enqueuedGen?: number,
+  enqueuedPauseSeq?: number
 ): Promise<void> {
-  switch (msg.type) {
-    case "init":
-      await handleInit(msg.modelBaseUrl, msg.maxTouchPoints);
-      break;
-    case "load-engine": {
-      const loadGen = enqueuedGen ?? currentLoadGeneration;
-      if (loadGen !== currentLoadGeneration) return;
-      await handleLoadEngine(msg.language, msg.voiceId, loadGen, msg.modelBaseUrl);
-      break;
-    }
-    case "switch-language": {
-      const switchGen = enqueuedGen ?? currentSwitchGeneration;
-      if (switchGen !== currentSwitchGeneration) return;
-      await handleSwitchLanguage(msg.language, msg.voiceId, switchGen, msg.generationId);
-      break;
-    }
-    case "speak": {
-      const validVoiceId = assertValidVoiceId(msg.voiceId);
-      if (!engine) {
-        const loadGen = ++currentLoadGeneration;
-        loadAbort?.abort();
-        await handleLoadEngine(msg.language, validVoiceId, loadGen);
-        if (!engine) return;
-      }
-      await stopActiveSynthesisLoop();
-      await ensureVoicePackLoaded(validVoiceId);
-      activeLanguage = msg.language;
-      activeVoiceId = validVoiceId;
-      activeSpeed = msg.speed;
-      isPaused = false;
-      isThrottled = false;
-      currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
-      sentFirstAudio = false;
-      firstAudioStartTs = performance.now();
+  const isMutation =
+    msg.type === "load-engine" ||
+    msg.type === "switch-language" ||
+    msg.type === "speak" ||
+    msg.type === "jump-paragraph" ||
+    msg.type === "jump-clause" ||
+    msg.type === "update-voice-speed" ||
+    msg.type === "stop-for-edit";
 
-      currentClauses = splitIntoClauses(msg.text, getVoiceById(validVoiceId).primaryLanguage, {
-        openingMaxChars: profile?.openingMaxChars,
-        steadyMaxChars: profile?.steadyMaxChars,
-      });
-      post({ type: "audio-flush", generationId: currentPlaybackGen });
-      await opfs.clearActiveRecording();
-      scheduler!.setDocument(currentClauses);
-      if (msg.startParagraph !== undefined && msg.startParagraph > 0) {
-        scheduler!.jumpToParagraph(msg.startParagraph);
+  if (isMutation) activeMutationCount++;
+  try {
+    switch (msg.type) {
+      case "init":
+        await handleInit(msg.modelBaseUrl, msg.maxTouchPoints);
+        break;
+      case "load-engine": {
+        const loadGen = enqueuedGen ?? currentLoadGeneration;
+        if (loadGen !== currentLoadGeneration) return;
+        await handleLoadEngine(msg.language, msg.voiceId, loadGen, msg.modelBaseUrl);
+        break;
       }
-      wakePauseWaiter();
-      post({ type: "clauses-ready", clauses: currentClauses, generationId: currentPlaybackGen });
-      scheduleSynthesisLoop(currentPlaybackGen);
-      break;
-    }
-    case "jump-paragraph": {
-      if (!scheduler) return;
-      await stopActiveSynthesisLoop();
-      isPaused = false;
-      isThrottled = false;
-      currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
-      sentFirstAudio = false;
-      firstAudioStartTs = performance.now();
-      post({ type: "audio-flush", generationId: currentPlaybackGen });
-      scheduler.jumpToParagraph(msg.paragraphIndex);
-      wakePauseWaiter();
-      scheduleSynthesisLoop(currentPlaybackGen);
-      break;
-    }
-    case "jump-clause": {
-      if (!scheduler) return;
-      await stopActiveSynthesisLoop();
-      isPaused = false;
-      isThrottled = false;
-      currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
-      post({ type: "audio-flush", generationId: currentPlaybackGen });
-      scheduler.jumpToClauseIndex(msg.clauseIndex);
-      wakePauseWaiter();
-      scheduleSynthesisLoop(currentPlaybackGen);
-      break;
-    }
-    case "update-voice-speed": {
-      if (!scheduler) return;
-      const validVoiceId = assertValidVoiceId(msg.voiceId);
-      await stopActiveSynthesisLoop();
-      await ensureVoicePackLoaded(validVoiceId);
-      activeVoiceId = validVoiceId;
-      activeSpeed = msg.speed;
-      isThrottled = false;
-      currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
-      post({ type: "audio-flush", generationId: currentPlaybackGen });
-      await opfs.clearActiveRecording();
-      scheduler.invalidateRecording(true, msg.startClauseIndex);
-      wakePauseWaiter();
-      if (!isPaused && currentClauses.length > 0) {
-        scheduleSynthesisLoop(currentPlaybackGen);
+      case "switch-language": {
+        const switchGen = enqueuedGen ?? currentSwitchGeneration;
+        if (switchGen !== currentSwitchGeneration) return;
+        await handleSwitchLanguage(msg.language, msg.voiceId, switchGen, msg.generationId);
+        break;
       }
-      break;
-    }
-    case "stop-for-edit":
-      isPaused = true;
-      isThrottled = false;
-      if (msg.generationId !== undefined) {
-        currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
-      }
-      if (msg.invalidateAudio) {
+      case "speak": {
+        const validVoiceId = assertValidVoiceId(msg.voiceId);
+        if (!engine) {
+          const loadGen = ++currentLoadGeneration;
+          loadAbort?.abort();
+          await handleLoadEngine(msg.language, validVoiceId, loadGen);
+          if (!engine) return;
+        }
         await stopActiveSynthesisLoop();
+        await ensureVoicePackLoaded(validVoiceId);
+        activeLanguage = msg.language;
+        activeVoiceId = validVoiceId;
+        activeSpeed = msg.speed;
+        const pausedAfterEnqueue = enqueuedPauseSeq !== undefined && pauseControlSeq !== enqueuedPauseSeq;
+        isPaused = pausedAfterEnqueue;
+        isThrottled = false;
+        currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
+        sentFirstAudio = false;
+        firstAudioStartTs = performance.now();
+
+        currentClauses = splitIntoClauses(msg.text, getVoiceById(validVoiceId).primaryLanguage, {
+          openingMaxChars: profile?.openingMaxChars,
+          steadyMaxChars: profile?.steadyMaxChars,
+        });
         post({ type: "audio-flush", generationId: currentPlaybackGen });
         await opfs.clearActiveRecording();
-        currentClauses = [];
-        scheduler?.setDocument([]);
+        scheduler!.setDocument(currentClauses);
+        if (msg.startParagraph !== undefined && msg.startParagraph > 0) {
+          scheduler!.jumpToParagraph(msg.startParagraph);
+        }
+        wakePauseWaiter();
+        post({ type: "clauses-ready", clauses: currentClauses, generationId: currentPlaybackGen });
+        if (!isPaused) {
+          scheduleSynthesisLoop(currentPlaybackGen);
+        }
+        break;
       }
-      break;
-    case "export-wav":
-      await handleExportWav(msg);
-      break;
-    default:
-      break;
+      case "jump-paragraph": {
+        if (!scheduler) return;
+        await stopActiveSynthesisLoop();
+        const pausedAfterEnqueue = enqueuedPauseSeq !== undefined && pauseControlSeq !== enqueuedPauseSeq;
+        isPaused = pausedAfterEnqueue;
+        isThrottled = false;
+        currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
+        sentFirstAudio = false;
+        firstAudioStartTs = performance.now();
+        post({ type: "audio-flush", generationId: currentPlaybackGen });
+        scheduler.jumpToParagraph(msg.paragraphIndex);
+        wakePauseWaiter();
+        if (!isPaused) {
+          scheduleSynthesisLoop(currentPlaybackGen);
+        }
+        break;
+      }
+      case "jump-clause": {
+        if (!scheduler) return;
+        await stopActiveSynthesisLoop();
+        const pausedAfterEnqueue = enqueuedPauseSeq !== undefined && pauseControlSeq !== enqueuedPauseSeq;
+        isPaused = pausedAfterEnqueue;
+        isThrottled = false;
+        currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
+        post({ type: "audio-flush", generationId: currentPlaybackGen });
+        scheduler.jumpToClauseIndex(msg.clauseIndex);
+        wakePauseWaiter();
+        if (!isPaused) {
+          scheduleSynthesisLoop(currentPlaybackGen);
+        }
+        break;
+      }
+      case "update-voice-speed": {
+        if (!scheduler) return;
+        const validVoiceId = assertValidVoiceId(msg.voiceId);
+        await stopActiveSynthesisLoop();
+        await ensureVoicePackLoaded(validVoiceId);
+        activeVoiceId = validVoiceId;
+        activeSpeed = msg.speed;
+        isThrottled = false;
+        currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
+        const pausedAfterEnqueue = enqueuedPauseSeq !== undefined && pauseControlSeq !== enqueuedPauseSeq;
+        isPaused = pausedAfterEnqueue ? true : !msg.resumePlayback;
+        post({ type: "audio-flush", generationId: currentPlaybackGen });
+        await opfs.clearActiveRecording();
+        scheduler.invalidateRecording(true, msg.startClauseIndex);
+        wakePauseWaiter();
+        if (!isPaused && currentClauses.length > 0) {
+          scheduleSynthesisLoop(currentPlaybackGen);
+        }
+        break;
+      }
+      case "stop-for-edit":
+        isPaused = true;
+        isThrottled = false;
+        if (msg.generationId !== undefined) {
+          currentPlaybackGen = Math.max(currentPlaybackGen, msg.generationId);
+        }
+        if (msg.invalidateAudio) {
+          await stopActiveSynthesisLoop();
+          post({ type: "audio-flush", generationId: currentPlaybackGen });
+          await opfs.clearActiveRecording();
+          currentClauses = [];
+          scheduler?.setDocument([]);
+        }
+        break;
+      case "export-wav":
+        await handleExportWav(msg);
+        break;
+      default:
+        break;
+    }
+  } finally {
+    if (isMutation) activeMutationCount = Math.max(0, activeMutationCount - 1);
   }
 }
 
@@ -869,6 +916,7 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
   if (!msg) return;
 
   if (msg.type === "cancel-load") {
+    canceledLoadGen = currentLoadGeneration;
     currentLoadGeneration++;
     const hadActiveAbort = loadAbort !== null;
     loadAbort?.abort();
@@ -879,6 +927,7 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
   }
   if (msg.type === "pause") {
     isPaused = true;
+    pauseControlSeq++;
     if (isExportingWav) {
       userPausedDuringExport = true;
       resumeRequestedDuringExport = false;
@@ -900,7 +949,13 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
     }
     isPaused = false;
     wakePauseWaiter();
-    if (runningLoopToken !== currentLoopToken && currentClauses.length > 0 && engine && scheduler) {
+    if (
+      activeMutationCount === 0 &&
+      runningLoopToken !== currentLoopToken &&
+      currentClauses.length > 0 &&
+      engine &&
+      scheduler
+    ) {
       scheduleSynthesisLoop(currentPlaybackGen);
     }
     return;
@@ -908,16 +963,25 @@ ctx.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
 
   let enqueuedGen: number | undefined;
   if (msg.type === "load-engine") {
+    canceledLoadGen = -1;
     enqueuedGen = ++currentLoadGeneration;
     loadAbort?.abort();
   } else if (msg.type === "switch-language") {
     enqueuedGen = ++currentSwitchGeneration;
     switchAbort?.abort();
+  } else if (msg.type === "stop-for-edit") {
+    isPaused = true;
+    pauseControlSeq++;
+    if (isExportingWav) {
+      userPausedDuringExport = true;
+      resumeRequestedDuringExport = false;
+    }
   }
 
+  const enqueuedPauseSeq = pauseControlSeq;
   messageQueue = messageQueue
     .catch(() => {})
-    .then(() => processQueuedMessage(msg, enqueuedGen))
+    .then(() => processQueuedMessage(msg, enqueuedGen, enqueuedPauseSeq))
     .catch((err) => {
       post({
         type: "synthesis-error",

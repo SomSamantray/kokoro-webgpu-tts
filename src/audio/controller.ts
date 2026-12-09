@@ -111,7 +111,8 @@ export class AudioStreamController {
   private closed = false;
   private throttled = false;
   private audioBlocked = false;
-  private resumeInFlight = false;
+  private resumeInFlightCount = 0;
+  private suspendInFlightCount = 0;
   private blockedTimer: ReturnType<typeof setTimeout> | null = null;
   private progressTimer: ReturnType<typeof setInterval> | null = null;
   private playedSamples = 0;
@@ -167,10 +168,35 @@ export class AudioStreamController {
     return total;
   }
 
+  private detachActiveNodes(): void {
+    for (const node of this.activeNodes) {
+      node.source.onended = null;
+      try {
+        node.source.stop();
+      } catch {
+        // Node may already have stopped.
+      }
+      try {
+        node.source.disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
+    }
+    this.activeNodes = [];
+    this.nextStartTime = 0;
+  }
+
   private ensureContext(): AudioContext | null {
     if (this.closed || typeof window === "undefined") return null;
     if (this.ctx && this.ctx.state !== "closed") {
       return this.ctx;
+    }
+    if (this.ctx) {
+      this.ctx.onstatechange = null;
+      this.detachActiveNodes();
+      this.stopProgressTimer();
+      this.updateThrottle();
+      this.ctx = null;
     }
     const Ctor =
       window.AudioContext ??
@@ -183,7 +209,7 @@ export class AudioStreamController {
       // Let the browser pick the device's native hardware sample rate (48/44.1 kHz).
       // Individual AudioBuffers carry 24000 Hz so the OS HAL resamples cleanly.
       const ctx = new Ctor();
-      ctx.onstatechange = () => this.handleContextStateChange();
+      ctx.onstatechange = () => this.handleContextStateChange(ctx);
       this.ctx = ctx;
       this.nextStartTime = 0;
       return ctx;
@@ -207,12 +233,22 @@ export class AudioStreamController {
         el.src = getSilentWavUri();
         this.silentAudioEl = el;
       }
-      this.silentAudioEl.currentTime = 0;
-      const playPromise = this.silentAudioEl.play();
-      if (playPromise && typeof playPromise.catch === "function") {
-        playPromise.catch(() => {});
+      if (this.silentAudioEl.readyState > 0) {
+        this.silentAudioEl.currentTime = 0;
       }
-      this.iosSilentUnlocked = true;
+      const playPromise = this.silentAudioEl.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        playPromise.then(
+          () => {
+            this.iosSilentUnlocked = true;
+          },
+          () => {
+            // Rejected (e.g. outside gesture); keep iosSilentUnlocked false so next tap retries.
+          }
+        );
+      } else {
+        this.iosSilentUnlocked = true;
+      }
     } catch {
       // Best-effort iOS AVAudioSession unlock; Web Audio still proceeds.
     }
@@ -255,7 +291,7 @@ export class AudioStreamController {
       this.playSilentWebAudioPulse(ctx);
     }
 
-    if (state !== "running") {
+    if (state !== "running" || this.suspendInFlightCount > 0) {
       this.resumeContext(ctx);
     } else {
       this.wasInterrupted = false;
@@ -264,27 +300,43 @@ export class AudioStreamController {
   }
 
   private resumeContext(ctx: AudioContext): void {
-    this.resumeInFlight = true;
+    this.resumeInFlightCount++;
     ctx
       .resume()
       .then(() => {
-        this.resumeInFlight = false;
-        this.reconcileContextState();
+        this.resumeInFlightCount = Math.max(0, this.resumeInFlightCount - 1);
+        if (this.closed || this.ctx !== ctx) return;
+        this.reconcileContextState(true);
       })
       .catch(() => {
-        this.resumeInFlight = false;
+        this.resumeInFlightCount = Math.max(0, this.resumeInFlightCount - 1);
+        if (this.closed || this.ctx !== ctx) return;
         if (!this.paused && !this.isDrained) {
           this.setAudioBlocked(true);
         }
       });
   }
 
-  private reconcileContextState(): void {
+  private suspendContext(ctx: AudioContext): void {
+    this.suspendInFlightCount++;
+    ctx
+      .suspend()
+      .then(() => {
+        this.suspendInFlightCount = Math.max(0, this.suspendInFlightCount - 1);
+        if (this.closed || this.ctx !== ctx) return;
+        this.reconcileContextState(false);
+      })
+      .catch(() => {
+        this.suspendInFlightCount = Math.max(0, this.suspendInFlightCount - 1);
+      });
+  }
+
+  private reconcileContextState(fromResume: boolean): void {
     if (this.closed || !this.ctx) return;
     const state = this.ctx.state as string;
-    if (this.suspendRequested) {
-      if (state === "running") {
-        void this.ctx.suspend().catch(() => {});
+    if (this.suspendRequested || this.paused) {
+      if (this.suspendRequested && state === "running" && this.suspendInFlightCount === 0) {
+        this.suspendContext(this.ctx);
       }
       this.setAudioBlocked(false);
       return;
@@ -292,29 +344,42 @@ export class AudioStreamController {
     if (state === "running") {
       this.wasInterrupted = false;
       this.setAudioBlocked(false);
-      if (!this.paused) {
-        this.pumpSchedule();
-        this.ensureProgressTimer();
+      this.pumpSchedule();
+      this.ensureProgressTimer();
+    } else if (!fromResume && state === "suspended" && this.resumeInFlightCount === 0) {
+      this.resumeContext(this.ctx);
+      if (!this.isDrained) {
+        this.scheduleBlockedCheck();
       }
-    } else if (!this.paused && !this.isDrained) {
+    } else if (!this.isDrained) {
       this.scheduleBlockedCheck();
     }
   }
 
-  private handleContextStateChange(): void {
-    if (this.closed || !this.ctx) return;
-    const state = this.ctx.state as string;
+  private handleContextStateChange(ctx: AudioContext): void {
+    if (this.closed || this.ctx !== ctx) return;
+    const state = ctx.state as string;
     if (state === "interrupted") {
       this.wasInterrupted = true;
     }
     if (state === "running") {
+      if (this.paused || this.suspendRequested) {
+        this.setAudioBlocked(false);
+        if (this.suspendRequested && this.suspendInFlightCount === 0) {
+          this.suspendContext(ctx);
+        }
+        return;
+      }
       this.wasInterrupted = false;
       this.setAudioBlocked(false);
-      if (!this.paused) {
-        this.pumpSchedule();
-        this.ensureProgressTimer();
-      }
-    } else if (!this.paused && !this.isDrained && !this.resumeInFlight) {
+      this.pumpSchedule();
+      this.ensureProgressTimer();
+    } else if (
+      !this.paused &&
+      !this.isDrained &&
+      this.resumeInFlightCount === 0 &&
+      this.suspendInFlightCount === 0
+    ) {
       this.setAudioBlocked(true);
     }
   }
@@ -384,7 +449,7 @@ export class AudioStreamController {
       this.pumpSchedule();
       this.ensureProgressTimer();
     } else {
-      if (!this.resumeInFlight) {
+      if (this.resumeInFlightCount === 0) {
         this.resumeContext(ctx);
       }
       this.scheduleBlockedCheck();
@@ -422,6 +487,21 @@ export class AudioStreamController {
         startTime,
         endTime,
       };
+
+      try {
+        source.start(startTime);
+      } catch (err) {
+        try {
+          source.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+        this.callbacks.onError?.(
+          err instanceof Error ? err.message : "Failed to schedule audio playback."
+        );
+        break;
+      }
+
       this.activeNodes.push(entry);
       this.nextStartTime = endTime;
 
@@ -443,8 +523,6 @@ export class AudioStreamController {
           this.stopProgressTimer();
         }
       };
-
-      source.start(startTime);
     }
 
     this.updateThrottle();
@@ -460,6 +538,7 @@ export class AudioStreamController {
         this.stopProgressTimer();
         return;
       }
+      this.updateThrottle();
       this.emitProgress(false);
     }, PROGRESS_POLL_MS);
   }
@@ -511,7 +590,7 @@ export class AudioStreamController {
     this.paused = false;
     this.suspendRequested = false;
     this.unlock({ forPlayback: true });
-    if (this.ctx && (this.ctx.state as string) === "running") {
+    if (this.ctx && (this.ctx.state as string) === "running" && this.suspendInFlightCount === 0) {
       this.pumpSchedule();
       this.ensureProgressTimer();
     } else if (!this.isDrained) {
@@ -525,11 +604,8 @@ export class AudioStreamController {
     this.suspendRequested = true;
     this.setAudioBlocked(false);
     this.stopProgressTimer();
-    if (this.ctx && (this.ctx.state as string) === "running") {
-      this.ctx
-        .suspend()
-        .then(() => this.reconcileContextState())
-        .catch(() => {});
+    if (this.ctx && (this.ctx.state as string) === "running" && this.suspendInFlightCount === 0) {
+      this.suspendContext(this.ctx);
     }
   }
 
@@ -538,22 +614,8 @@ export class AudioStreamController {
       this.minGenerationId = nextMinGenerationId;
     }
     this.stopProgressTimer();
-    for (const node of this.activeNodes) {
-      node.source.onended = null;
-      try {
-        node.source.stop();
-      } catch {
-        // Node may already have stopped.
-      }
-      try {
-        node.source.disconnect();
-      } catch {
-        // Ignore disconnect errors.
-      }
-    }
-    this.activeNodes = [];
+    this.detachActiveNodes();
     this.pendingChunks = [];
-    this.nextStartTime = 0;
     this.activeClauseId = -1;
     this.lastReportedClauseId = -1;
     this.lastReportedDrained = true;
@@ -564,6 +626,7 @@ export class AudioStreamController {
   async close(): Promise<void> {
     this.closed = true;
     this.paused = true;
+    this.suspendRequested = false;
     this.flush();
     if (this.blockedTimer !== null) {
       clearTimeout(this.blockedTimer);

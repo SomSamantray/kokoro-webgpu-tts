@@ -78,6 +78,7 @@ export interface ActionCardProps {
   onSpeedChange: (speed: number) => void;
   onLoadEngine: () => void;
   onRetryError: () => void;
+  onDismissExportError: () => void;
   onCancelLoad: () => void;
   onPrimaryPlaybackClick: () => void;
   onUnlockAudio: () => void;
@@ -324,11 +325,24 @@ export function StickyActionCard(props: ActionCardProps) {
             aria-valuemin={0}
             aria-valuemax={Math.max(1, props.totalClauses)}
             aria-valuenow={Math.max(0, props.activeClauseIndex + 1)}
-            onClick={(e) => {
+            onPointerDown={(e) => {
               if (props.totalClauses <= 0) return;
               const rect = e.currentTarget.getBoundingClientRect();
+              if (rect.width <= 0) return;
+              e.currentTarget.setPointerCapture?.(e.pointerId);
               const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
               props.onSeekClause(Math.min(props.totalClauses - 1, Math.floor(ratio * props.totalClauses)));
+            }}
+            onPointerMove={(e) => {
+              if (props.totalClauses <= 0 || e.buttons === 0) return;
+              if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              if (rect.width <= 0) return;
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              const nextIdx = Math.min(props.totalClauses - 1, Math.floor(ratio * props.totalClauses));
+              if (nextIdx !== props.activeClauseIndex) {
+                props.onSeekClause(nextIdx);
+              }
             }}
             onKeyDown={(e) => {
               if (props.totalClauses <= 0) return;
@@ -338,23 +352,25 @@ export function StickyActionCard(props: ActionCardProps) {
                 props.onSeekClause(Math.max(0, props.activeClauseIndex - 1));
               }
             }}
-            className="relative h-2.5 w-full cursor-pointer overflow-hidden rounded-full bg-[#EBEBEB]"
+            className="cursor-pointer py-4 -my-3 touch-none"
           >
-            {props.totalClauses > 0 &&
-              cachedRanges.map((range) => (
-                <div
-                  key={`${range.start}-${range.end}`}
-                  className="absolute top-0 bottom-0 bg-[#CCCCCC]"
-                  style={{
-                    left: `${(range.start / props.totalClauses) * 100}%`,
-                    width: `${Math.max(1.5, ((range.end - range.start + 1) / props.totalClauses) * 100)}%`,
-                  }}
-                />
-              ))}
-            <div
-              className="absolute top-0 bottom-0 left-0 rounded-full bg-[#222222] transition-all duration-150"
-              style={{ width: `${playedRatio}%` }}
-            />
+            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
+              {props.totalClauses > 0 &&
+                cachedRanges.map((range) => (
+                  <div
+                    key={`${range.start}-${range.end}`}
+                    className="absolute top-0 bottom-0 bg-[#CCCCCC]"
+                    style={{
+                      left: `${(range.start / props.totalClauses) * 100}%`,
+                      width: `${Math.max(1.5, ((range.end - range.start + 1) / props.totalClauses) * 100)}%`,
+                    }}
+                  />
+                ))}
+              <div
+                className="absolute top-0 bottom-0 left-0 rounded-full bg-[#222222] transition-all duration-150"
+                style={{ width: `${playedRatio}%` }}
+              />
+            </div>
           </div>
           <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#717171] tabular-nums">
             <span>

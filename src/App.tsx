@@ -23,7 +23,27 @@ import type { PrimaryLanguage } from "./g2p/vocab";
 const MODEL_BASE_URL =
   (import.meta.env.VITE_MODEL_BASE_URL as string | undefined) || DEFAULT_HF_MODEL_BASE_URL;
 
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 1024px)").matches
+      : true
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const onChange = () => setIsDesktop(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  return isDesktop;
+}
+
 export function App() {
+  const isDesktop = useIsDesktop();
   const [language, setLanguage] = useState<PrimaryLanguage>("en");
   const [voiceId, setVoiceId] = useState<string>("af_heart");
   const [speed, setSpeed] = useState<number>(1.0);
@@ -66,21 +86,17 @@ export function App() {
   const workerRef = useRef<Worker | null>(null);
   const audioRef = useRef<AudioStreamController | null>(null);
   const playbackGenRef = useRef<number>(0);
+  const exportGenRef = useRef<number>(0);
   const synthesisCompleteRef = useRef<boolean>(false);
   const isLoadingRef = useRef<boolean>(false);
   const prevLanguageRef = useRef<PrimaryLanguage>("en");
   const prevVoiceRef = useRef<string>("af_heart");
-  const pendingSpeakAfterLoadRef = useRef<boolean>(false);
   const readyDownloadUrlRef = useRef<string | null>(null);
   const latestLanguageRef = useRef<PrimaryLanguage>(language);
   const latestVoiceIdRef = useRef<string>(voiceId);
-  const latestTextRef = useRef<string>(text);
-  const latestSpeedRef = useRef<number>(speed);
 
   latestLanguageRef.current = language;
   latestVoiceIdRef.current = voiceId;
-  latestTextRef.current = text;
-  latestSpeedRef.current = speed;
 
   const wordCount = useMemo(() => countWords(text, language), [text, language]);
   const estimatedSeconds = useMemo(
@@ -95,11 +111,15 @@ export function App() {
   const modelApproxMb = (profile ? selectModelSpec(profile) : WEBGPU_FP32_MODEL_SPEC).approxMb;
 
   const clearReadyDownload = useCallback(() => {
+    exportGenRef.current++;
     if (readyDownloadUrlRef.current) {
       URL.revokeObjectURL(readyDownloadUrlRef.current);
       readyDownloadUrlRef.current = null;
     }
     setReadyDownload(null);
+    setIsExporting(false);
+    setExportProgress(null);
+    setExportError(null);
   }, []);
 
   const postToWorker = useCallback((msg: WorkerInboundMessage) => {
@@ -145,7 +165,6 @@ export function App() {
       const nextGen = ++playbackGenRef.current;
       audio.flush(nextGen);
       isLoadingRef.current = false;
-      pendingSpeakAfterLoadRef.current = false;
       setIsLoadingEngine(false);
       setLoadProgress(null);
       setIsPlaying(false);
@@ -213,32 +232,12 @@ export function App() {
             audio.setMobileBudget(msg.profile.isMobile);
           }
           setLiveStatusAnnouncement("Voice engine ready.");
-          if (pendingSpeakAfterLoadRef.current) {
-            pendingSpeakAfterLoadRef.current = false;
-            synthesisCompleteRef.current = false;
-            const genId = ++playbackGenRef.current;
-            audio.flush(genId);
-            setMode("listen");
-            setIsPlaying(true);
-            setIsPaused(false);
-            setHasSpokenCurrentText(true);
-            audio.resume();
-            worker.postMessage({
-              type: "speak",
-              text: latestTextRef.current,
-              language: msg.language,
-              voiceId: msg.voiceId,
-              speed: latestSpeedRef.current,
-              generationId: genId,
-            } satisfies WorkerInboundMessage);
-          }
           break;
         case "load-error":
           isLoadingRef.current = false;
           setIsLoadingEngine(false);
           setLoadProgress(null);
           setLoadError(msg.message);
-          pendingSpeakAfterLoadRef.current = false;
           setLiveStatusAnnouncement(`Error: ${msg.message}`);
           if (msg.duringLanguageSwitch) {
             setLanguage(prevLanguageRef.current);
@@ -295,9 +294,11 @@ export function App() {
           setLiveStatusAnnouncement("Finished synthesizing document.");
           break;
         case "export-progress":
+          if (msg.exportId !== exportGenRef.current) break;
           setExportProgress({ completed: msg.completed, total: msg.total });
           break;
         case "export-ready": {
+          if (msg.exportId !== exportGenRef.current) break;
           setIsExporting(false);
           setExportProgress(null);
           setExportError(null);
@@ -318,6 +319,7 @@ export function App() {
           break;
         }
         case "export-error":
+          if (msg.exportId !== exportGenRef.current) break;
           setIsExporting(false);
           setExportProgress(null);
           setExportError(msg.message);
@@ -358,6 +360,7 @@ export function App() {
   }, [language, voiceId, postToWorker]);
 
   const handleRetryError = useCallback(() => {
+    setExportError(null);
     if (!engineLoaded) {
       handleLoadEngine();
     } else {
@@ -365,9 +368,12 @@ export function App() {
     }
   }, [engineLoaded, handleLoadEngine]);
 
+  const handleDismissExportError = useCallback(() => {
+    setExportError(null);
+  }, []);
+
   const handleCancelLoad = useCallback(() => {
     isLoadingRef.current = false;
-    pendingSpeakAfterLoadRef.current = false;
     postToWorker({ type: "cancel-load" });
     setIsLoadingEngine(false);
     setLoadProgress(null);
@@ -378,13 +384,7 @@ export function App() {
   }, []);
 
   const handlePrimaryPlaybackClick = useCallback(() => {
-    if (!canSpeak) return;
-    if (!engineLoaded) {
-      audioRef.current?.unlock({ forPlayback: true });
-      pendingSpeakAfterLoadRef.current = true;
-      handleLoadEngine();
-      return;
-    }
+    if (!canSpeak || !engineLoaded) return;
 
     if (isPlaying) {
       setIsPlaying(false);
@@ -417,7 +417,6 @@ export function App() {
   }, [
     canSpeak,
     engineLoaded,
-    handleLoadEngine,
     hasSpokenCurrentText,
     isPaused,
     isPlaying,
@@ -571,6 +570,7 @@ export function App() {
           voiceId: nextVoice,
           speed,
           startClauseIndex: Math.max(0, activeClauseIndex),
+          resumePlayback: isPlaying,
           generationId: genId,
         });
       }
@@ -595,6 +595,7 @@ export function App() {
           voiceId,
           speed: nextSpeed,
           startClauseIndex: Math.max(0, activeClauseIndex),
+          resumePlayback: isPlaying,
           generationId: genId,
         });
       }
@@ -604,12 +605,13 @@ export function App() {
 
   const handleDownloadAudio = useCallback(() => {
     if (!engineLoaded || !canSpeak || !opfsPersistent || isExporting) return;
+    const exportId = ++exportGenRef.current;
     setExportError(null);
     setIsExporting(true);
     if (!hasSpokenCurrentText) {
-      postToWorker({ type: "export-wav", text, language, voiceId, speed });
+      postToWorker({ type: "export-wav", exportId, text, language, voiceId, speed });
     } else {
-      postToWorker({ type: "export-wav" });
+      postToWorker({ type: "export-wav", exportId });
     }
   }, [canSpeak, engineLoaded, hasSpokenCurrentText, isExporting, language, opfsPersistent, postToWorker, speed, text, voiceId]);
 
@@ -643,6 +645,7 @@ export function App() {
     onSpeedChange: handleSpeedChange,
     onLoadEngine: handleLoadEngine,
     onRetryError: handleRetryError,
+    onDismissExportError: handleDismissExportError,
     onCancelLoad: handleCancelLoad,
     onPrimaryPlaybackClick: handlePrimaryPlaybackClick,
     onUnlockAudio: handleUnlockAudio,
@@ -693,13 +696,11 @@ export function App() {
             onRestoreStarter={() => handleTextChange(STARTER_PASSAGES[language])}
           />
 
-          <div className="hidden lg:block">
-            <StickyActionCard {...cardProps} />
-          </div>
+          {isDesktop && <StickyActionCard {...cardProps} />}
         </div>
       </main>
 
-      <MobileDock {...cardProps} />
+      {!isDesktop && <MobileDock {...cardProps} />}
     </div>
   );
 }

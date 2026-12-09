@@ -137,8 +137,7 @@ describe("AudioStreamController (universal native-rate gapless playback & iOS un
   });
 
   it("lazily constructs a native-rate AudioContext on unlock(), sets audioSession=playback, and recovers from iOS interrupted state", async () => {
-    const progress: AudioProgressSnapshot[] = [];
-    const ctrl = new AudioStreamController({ onProgress: (s) => progress.push(s) });
+    const ctrl = new AudioStreamController({ onProgress: () => {} });
 
     // No AudioContext constructed on instantiation (prevents pre-gesture mobile lock)
     expect(activeCtx).toBeNull();
@@ -166,7 +165,7 @@ describe("AudioStreamController (universal native-rate gapless playback & iOS un
     await ctrl.close();
   });
 
-  it("chains 24 kHz buffers gaplessly on a 48 kHz native context, enforces rolling window & backpressure, and rejects stale generations", async () => {
+  it("chains 24 kHz buffers gaplessly, refills rolling window + releases backpressure on onended/timer, and rejects stale generations", async () => {
     const progress: AudioProgressSnapshot[] = [];
     const throttles: boolean[] = [];
     const ctrl = new AudioStreamController(
@@ -186,24 +185,34 @@ describe("AudioStreamController (universal native-rate gapless playback & iOS un
       ctrl.enqueueChunk(1, i, threeSec.slice(), 24000);
     }
 
-    // Backpressure triggered at >=15s
+    // Backpressure triggered at >=15s; rolling window caps scheduled nodes at 4 (+ 1 unlock pulse = 5)
     expect(throttles).toEqual([true]);
-    // Rolling window caps scheduled AudioBufferSourceNodes at 4 (+ 1 initial silent unlock pulse = 5)
     expect(activeCtx!.createdSources.length).toBe(5);
     expect(ctrl.isDrained).toBe(false);
 
     const s0 = activeCtx!.createdSources[1];
     const s1 = activeCtx!.createdSources[2];
     expect(s0.buffer!.sampleRate).toBe(24000);
-    expect(s0.startedAt).toBeCloseTo(0.05, 5); // 50ms cold-start lead-in
-    expect(s1.startedAt).toBeCloseTo(3.05, 5); // gapless chaining
+    expect(s0.startedAt).toBeCloseTo(0.05, 5);
+    expect(s1.startedAt).toBeCloseTo(3.05, 5);
+
+    // Advancing currentTime triggers PROGRESS_POLL_MS clause progression
+    activeCtx!.currentTime = 3.5;
+    vi.advanceTimersByTime(100);
+    expect(progress.at(-1)?.activeClauseId).toBe(1);
+
+    // Finishing chunks via onended refills rolling window from pendingChunks and releases throttle <= 8s
+    s0.onended?.();
+    expect(activeCtx!.createdSources.length).toBe(6); // refilled 5th speech chunk
+    s1.onended?.();
+    expect(activeCtx!.createdSources.length).toBe(7); // refilled 6th speech chunk
+    activeCtx!.currentTime = 11.0;
+    vi.advanceTimersByTime(100);
+    expect(throttles).toEqual([true, false]);
 
     // Stale generation chunks are dropped after flush(2)
     ctrl.flush(2);
-    expect(s0.stopped).toBe(true);
-    expect(s0.disconnected).toBe(true);
     expect(ctrl.isDrained).toBe(true);
-    expect(throttles).toEqual([true, false]);
 
     ctrl.enqueueChunk(1, 99, threeSec.slice(), 24000);
     expect(ctrl.isDrained).toBe(true); // gen 1 < minGen 2 dropped
@@ -214,6 +223,62 @@ describe("AudioStreamController (universal native-rate gapless playback & iOS un
     sNext.onended?.();
     expect(ctrl.isDrained).toBe(true);
     expect(progress.at(-1)).toMatchObject({ activeClauseId: 10, drained: true });
+
+    await ctrl.close();
+  });
+
+  it("handles fast Pause->Resume race, re-suspends paused audio after iOS interruption, and fires BLOCKED_GRACE_MS when Safari stays suspended", async () => {
+    const blockedEvents: boolean[] = [];
+    const ctrl = new AudioStreamController({
+      onProgress: () => {},
+      onBlockedChange: (b) => blockedEvents.push(b),
+    });
+
+    ctrl.resume();
+    await Promise.resolve();
+    ctrl.enqueueChunk(1, 0, new Float32Array(24000).fill(0.3), 24000);
+
+    // Fast Pause -> Resume while suspend() is still pending
+    let resolveSuspend!: () => void;
+    activeCtx!.suspend = vi.fn(
+      () =>
+        new Promise<void>((res) => {
+          resolveSuspend = () => {
+            activeCtx!.state = "suspended";
+            activeCtx!.onstatechange?.();
+            res();
+          };
+        })
+    );
+    ctrl.pause();
+    ctrl.resume(); // user tapped Resume before suspend() resolved!
+    resolveSuspend();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.isRunning).toBe(true);
+
+    // Pause while iOS is interrupted -> when OS returns state to "running", immediately re-suspend
+    activeCtx!.suspend = vi.fn(async () => {
+      activeCtx!.state = "suspended";
+    });
+    activeCtx!.state = "interrupted";
+    activeCtx!.onstatechange?.();
+    ctrl.pause();
+    activeCtx!.state = "running";
+    activeCtx!.onstatechange?.();
+    expect(activeCtx!.suspend).toHaveBeenCalledTimes(1);
+
+    // Silent autoplay block: resume() resolves without throwing, yet state stays "suspended" -> grace timer triggers blocked
+    blockedEvents.length = 0;
+    activeCtx!.resume = vi.fn(async () => {
+      // stays suspended
+    });
+    activeCtx!.state = "suspended";
+    ctrl.resume();
+    await Promise.resolve();
+    expect(blockedEvents).toEqual([]);
+    vi.advanceTimersByTime(400);
+    expect(blockedEvents).toEqual([true]);
 
     await ctrl.close();
   });

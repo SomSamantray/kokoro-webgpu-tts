@@ -328,11 +328,20 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     expect(desktopAudio.speechBuffers[0].peak).toBeGreaterThan(0.15);
     expect(desktopAudio.speechBuffers[0].rms).toBeGreaterThan(0.02);
 
-    // Pause -> Resume mid-playback works cleanly
+    // Pause -> Resume mid-playback suspends and resumes hardware AudioContext cleanly
     await page.getByTestId("speak-btn").click(); // Pause
     await expect(page.getByTestId("speak-btn")).toContainText("Resume");
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __audioSpy: { lastCtxState: string; suspendCalls: number } }).__audioSpy))
+      .toMatchObject({ lastCtxState: "suspended" });
+    const pausedSpy = await page.evaluate(() => (window as unknown as { __audioSpy: { suspendCalls: number } }).__audioSpy);
+    expect(pausedSpy.suspendCalls).toBeGreaterThanOrEqual(1);
+
     await page.getByTestId("speak-btn").click(); // Resume
     await expect(page.getByTestId("speak-btn")).toContainText("Pause");
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __audioSpy: { lastCtxState: string } }).__audioSpy.lastCtxState))
+      .toBe("running");
 
     await page.getByTestId("paragraph-1").click();
     await expect(page.getByTestId("paragraph-1")).toHaveAttribute("aria-current", "true", {
@@ -365,6 +374,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     const wavBytes = await readFile(dlPath!);
     await writeFile("test-results/real-en-webgpu.wav", wavBytes);
     assertRealHumanSpeech(analyzeSpeechWav(wavBytes), "EN-WebGPU", 3.0);
+    await expect(page.getByTestId("direct-wav-link")).toBeVisible();
 
     await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.getByTestId("text-editor")).toBeVisible();
@@ -382,6 +392,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
+    await installWebAudioSpy(page);
     await routeCachedKokoroAssets(page);
 
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -413,11 +424,24 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await writeFile("test-results/real-zh-webgpu.wav", zhWav);
     assertRealHumanSpeech(analyzeSpeechWav(zhWav), "ZH-WebGPU", 1.5);
 
-    // Speak + mid-playback pace adjustment
+    // Speak + mid-playback pace adjustment continues producing live speech even after initial synthesis caught up
     await page.getByTestId("speak-btn").click();
     await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length), {
+        timeout: 30_000,
+      })
+      .toBeGreaterThanOrEqual(1);
+    const buffersBeforePaceChange = await page.evaluate(
+      () => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length
+    );
     await page.getByTestId("speed-1.25").click();
     await expect(page.getByTestId("listen-canvas")).toBeVisible();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length), {
+        timeout: 30_000,
+      })
+      .toBeGreaterThan(buffersBeforePaceChange);
     expect(pageErrors).toEqual([]);
   });
 
@@ -484,6 +508,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
+    await installWebAudioSpy(page);
     await routeCachedKokoroAssets(page);
 
     await page.addInitScript(() => {
@@ -537,6 +562,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
+    await installWebAudioSpy(page);
     await routeCachedKokoroAssets(page);
 
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -649,10 +675,31 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
       expect(mobileAudio.speechBuffers[0].peak).toBeGreaterThan(0.15);
       expect(mobileAudio.speechBuffers[0].rms).toBeGreaterThan(0.02);
 
-      // Open Controls sheet, verify visible & clean layout
+      // Pause -> Resume on mobile bottom bar
+      await page.getByTestId("mobile-speak-btn").click();
+      await expect(page.getByTestId("mobile-speak-btn")).toContainText("Resume");
+      await page.getByTestId("mobile-speak-btn").click();
+      await expect(page.getByTestId("mobile-speak-btn")).toContainText("Pause");
+
+      // Open Controls sheet, change speed mid-playback (verifying new speech buffers schedule!), close with Escape
+      const mobileBuffersBefore = await page.evaluate(
+        () => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length
+      );
       await page.getByTestId("mobile-controls-trigger").click();
       await expect(page.getByTestId("mobile-controls-sheet")).toBeVisible();
+      await page.getByTestId("speed-1.25").click();
+      await expect
+        .poll(
+          () =>
+            page.evaluate(
+              () => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length
+            ),
+          { timeout: 30_000 }
+        )
+        .toBeGreaterThan(mobileBuffersBefore);
       await page.screenshot({ path: "test-results/mobile-sheet.png", fullPage: false });
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("mobile-controls-sheet")).toHaveCount(0);
       expect(pageErrors).toEqual([]);
     } finally {
       await context.close();
