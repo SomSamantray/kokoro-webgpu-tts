@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AudioStreamController, type AudioProgressSnapshot } from "../src/audio/controller";
+import { AudioStreamController, type AudioBufferingState, type AudioProgressSnapshot } from "../src/audio/controller";
+import { polishClausePcm } from "../src/audio/stitch";
 
 class MockAudioBuffer {
   readonly numberOfChannels: number;
@@ -321,5 +322,89 @@ describe("AudioStreamController (universal native-rate gapless playback & iOS un
     expect(ctrl.isRunning).toBe(true);
 
     await ctrl.close();
+  });
+
+  it("holds chunks during adaptive pre-buffer runway without deadlocking backpressure, releases on target or markSynthesisComplete, and refills on underrun without suspending AudioContext", async () => {
+    const bufferingStates: AudioBufferingState[] = [];
+    const throttles: boolean[] = [];
+    const ctrl = new AudioStreamController(
+      {
+        onProgress: () => {},
+        onBufferingChange: (s) => bufferingStates.push(s),
+        onThrottleChange: (t) => throttles.push(t),
+      },
+      { isMobile: true }
+    );
+
+    ctrl.resume();
+    await Promise.resolve();
+
+    // Even if caller requests a target >= highWaterSec (16s), it clamps below highWaterSec and NEVER throttles during runway!
+    ctrl.setPrebufferTargetSec(20, 5);
+    expect(bufferingStates.at(-1)?.buffering).toBe(true);
+
+    // Enqueue 4s (below clamped 14s target) -> held in pendingChunks, 0 speech sources scheduled yet (+1 unlock pulse)
+    ctrl.enqueueChunk(1, 0, new Float32Array(24000 * 4).fill(0.25), 24000);
+    expect(activeCtx!.createdSources.length).toBe(1);
+    expect(throttles).toEqual([]);
+
+    // Lower target to 6s and add 3s more -> reaches 7s >= 6s -> releases runway & schedules both chunks gaplessly!
+    ctrl.setPrebufferTargetSec(6, 5);
+    ctrl.enqueueChunk(1, 1, new Float32Array(24000 * 3).fill(0.25), 24000);
+    expect(bufferingStates.at(-1)?.buffering).toBe(false);
+    expect(activeCtx!.createdSources.length).toBe(3); // 1 unlock + 2 speech chunks
+
+    // Mid-document underrun (both nodes finish before markSynthesisComplete): keeps AudioContext running & re-arms mini-runway
+    const s0 = activeCtx!.createdSources[1];
+    const s1 = activeCtx!.createdSources[2];
+    s0.onended?.();
+    s1.onended?.();
+    expect(activeCtx!.suspend).not.toHaveBeenCalled();
+    expect(bufferingStates.at(-1)?.buffering).toBe(true);
+
+    // Final short 2s chunk arrives + markSynthesisComplete() releases mini-runway immediately
+    ctrl.enqueueChunk(1, 2, new Float32Array(24000 * 2).fill(0.25), 24000);
+    expect(activeCtx!.createdSources.length).toBe(3); // still waiting for 5s mini-runway
+    ctrl.pause();
+    expect(bufferingStates.at(-1)?.buffering).toBe(false);
+    ctrl.resume();
+    await Promise.resolve();
+    ctrl.markSynthesisComplete();
+    expect(bufferingStates.at(-1)?.buffering).toBe(false);
+    expect(activeCtx!.createdSources.length).toBe(4); // immediately scheduled!
+
+    await ctrl.close();
+  });
+
+  it("polishClausePcm trims Kokoro dead air safely, applies zero-endpoint cosine fades, and scales breath pauses with speed", () => {
+    const sr = 24000;
+    // 300ms leading silence + 200ms 440Hz tone + 300ms trailing silence
+    const raw = new Float32Array(Math.round(sr * 0.8));
+    const toneStart = Math.round(sr * 0.3);
+    const toneEnd = Math.round(sr * 0.5);
+    for (let i = toneStart; i < toneEnd; i++) {
+      raw[i] = 0.4 * Math.sin((2 * Math.PI * 440 * i) / sr);
+    }
+
+    const sentence1x = polishClausePcm(raw, sr, "sentence", 1.0, false);
+    const sentence2x = polishClausePcm(raw, sr, "sentence", 2.0, false);
+    const para1x = polishClausePcm(raw, sr, "paragraph", 1.0, false);
+    const finalClause = polishClausePcm(raw, sr, "paragraph", 1.0, true);
+
+    // Dead air trimmed significantly compared to original 800ms
+    expect(sentence1x.speechDurationSec).toBeLessThan(0.35);
+    expect(sentence1x.speechDurationSec).toBeGreaterThan(0.2);
+    // Raised-cosine fade guarantees click-free zero start AND end endpoints
+    expect(Math.abs(sentence1x.pcm[0])).toBeLessThan(1e-6);
+    expect(Math.abs(finalClause.pcm[finalClause.pcm.length - 1])).toBeLessThan(1e-6);
+    // Paragraph pause > sentence pause > faster speed pause > final clause (0 pad)
+    expect(para1x.pcm.length).toBeGreaterThan(sentence1x.pcm.length);
+    expect(sentence1x.pcm.length).toBeGreaterThan(sentence2x.pcm.length);
+    expect(sentence2x.pcm.length).toBeGreaterThan(finalClause.pcm.length);
+
+    // All-quiet chunk never returns empty
+    const quiet = new Float32Array(1000).fill(0.0001);
+    const quietRes = polishClausePcm(quiet, sr, "clause", 1.0, true);
+    expect(quietRes.pcm.length).toBe(1000);
   });
 });

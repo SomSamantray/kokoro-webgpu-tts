@@ -35,12 +35,12 @@ export const LANGUAGE_TABS: readonly { id: PrimaryLanguage; label: string; nativ
 export const STARTER_PASSAGES: Record<PrimaryLanguage, string> = {
   en: `Good engineering disappears so the voice takes center stage. Paste any article, book chapter, or study notes up to 10,000 words here and press Speak to hear it immediately in natural studio speech.
 
-Everything runs right inside your browser on WebGPU with zero cloud servers and zero tracking. Audio streams smoothly from the very first clause while upcoming sections prepare quietly in the background.
+Everything runs privately right inside your browser with zero cloud servers and zero tracking. Audio streams smoothly from the very first sentence while upcoming sections prepare quietly in the background.
 
 Tap any paragraph while listening to jump straight there, adjust the pace anytime, or save the complete recording directly to your device when ready.`,
   hi: `बेहतर तकनीक वही है जो बिल्कुल सहज लगे। यहाँ दस हज़ार शब्दों तक कोई भी लेख, कहानी या नोट्स पेस्ट करें और सीधे अपने ब्राउज़र में साफ़ और प्राकृतिक आवाज़ सुनें।
 
-यह पूरा मॉडल बिना किसी सर्वर के आपके डिवाइस पर स्थानीय रूप से चलता है। ऑडियो पहले ही वाक्य से तुरंत शुरू होता है और आगे के हिस्से चुपचाप तैयार होते रहते हैं।
+यह स्टूडियो आवाज़ बिना किसी सर्वर के आपके डिवाइस पर पूरी तरह निजी रूप से चलती है। ऑडियो पहले ही वाक्य से तुरंत शुरू होता है और आगे के हिस्से चुपचाप तैयार होते रहते हैं।
 
 सुनते समय किसी भी पैराग्राफ़ पर क्लिक करके सीधे वहाँ पहुँचें, गति बदलें, या पूरी रिकॉर्डिंग डाउनलोड करें।`,
   zh: `好的工程设计会悄然隐去，只留下自然流畅的声音。在这里粘贴最多一万字的文章、章节或笔记，点击播放即可在浏览器中聆听清晰自然的人声。

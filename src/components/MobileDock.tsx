@@ -1,10 +1,14 @@
-import { useEffect, useState } from "react";
-import { AlertCircle, Loader2, Pause, Play, SlidersHorizontal, Sparkles, Volume2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertCircle, Loader2, Pause, Play, SlidersHorizontal, Volume2, X } from "lucide-react";
 import { computePlayedPercent, StickyActionCard, type ActionCardProps } from "./StickyActionCard";
 
 export function MobileDock(props: ActionCardProps) {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasSheetOpenRef = useRef(false);
 
   useEffect(() => {
     const vv = window.visualViewport;
@@ -32,10 +36,35 @@ export function MobileDock(props: ActionCardProps) {
   }, []);
 
   useEffect(() => {
-    if (!sheetOpen) return;
+    if (!sheetOpen) {
+      if (wasSheetOpenRef.current) {
+        wasSheetOpenRef.current = false;
+        triggerRef.current?.focus();
+      }
+      return;
+    }
+    wasSheetOpenRef.current = true;
+    closeBtnRef.current?.focus();
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setSheetOpen(false);
+        return;
+      }
+      if (e.key === "Tab" && sheetRef.current) {
+        const focusable = sheetRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -45,41 +74,34 @@ export function MobileDock(props: ActionCardProps) {
   if (keyboardOpen && !sheetOpen) return null;
 
   const playedRatio = computePlayedPercent(props.activeClauseIndex, props.totalClauses);
+  const runwayPercent =
+    props.runwayBuffering.targetSec > 0
+      ? Math.min(99, Math.round((props.runwayBuffering.bufferedSec / props.runwayBuffering.targetSec) * 100))
+      : 0;
 
   const renderPrimaryAction = () => {
-    if (props.isLoadingEngine) {
+    if (props.isPreparingSpeak || props.isPreparingExport) {
+      const label = props.isPreparingExport
+        ? "Preparing audio file"
+        : (props.loadProgress?.phase ?? "Preparing studio voice");
       return (
         <div
           data-testid="mobile-load-progress"
           className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-[#FAFAFA] px-3.5 py-2 text-xs font-medium text-[#222222]"
         >
           <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#FF385C]" aria-hidden="true" />
-          <span className="min-w-0 truncate">{props.loadProgress?.phase ?? "Loading…"}</span>
-          <span className="ml-auto shrink-0 tabular-nums">{props.loadProgress?.percent ?? 0}%</span>
+          <span className="min-w-0 truncate">{label}…</span>
+          <span className="ml-auto shrink-0 tabular-nums">{props.loadProgress?.percent ?? 6}%</span>
           <button
             type="button"
-            aria-label="Cancel download"
+            aria-label="Cancel"
             data-testid="mobile-cancel-load-btn"
             onClick={props.onCancelLoad}
-            className="-mr-1.5 ml-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#717171] hover:bg-[#EBEBEB] hover:text-[#222222]"
+            className="-mr-1.5 ml-0.5 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#717171] hover:bg-[#EBEBEB] hover:text-[#222222]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
-      );
-    }
-
-    if (!props.engineLoaded) {
-      return (
-        <button
-          type="button"
-          data-testid="mobile-load-btn"
-          onClick={props.onLoadEngine}
-          className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3 text-sm font-semibold text-white"
-        >
-          <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span className="truncate">Load (~{props.modelApproxMb} MB)</span>
-        </button>
       );
     }
 
@@ -88,6 +110,7 @@ export function MobileDock(props: ActionCardProps) {
       <button
         type="button"
         data-testid="mobile-speak-btn"
+        aria-label={props.isPlaying ? "Pause playback" : playbackLabel}
         disabled={!props.canSpeak}
         onClick={props.onPrimaryPlaybackClick}
         className={`flex min-w-0 flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-white disabled:opacity-40 ${
@@ -95,10 +118,17 @@ export function MobileDock(props: ActionCardProps) {
         }`}
       >
         {props.isPlaying ? (
-          <>
-            <Pause className="h-4 w-4 shrink-0" aria-hidden="true" />
-            Pause
-          </>
+          props.runwayBuffering.buffering ? (
+            <>
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+              <span className="truncate">Composing… {runwayPercent > 0 ? `${runwayPercent}%` : ""}</span>
+            </>
+          ) : (
+            <>
+              <Pause className="h-4 w-4 shrink-0" aria-hidden="true" />
+              Pause
+            </>
+          )
         ) : (
           <>
             <Play className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -129,7 +159,15 @@ export function MobileDock(props: ActionCardProps) {
         <div className="mb-2.5 h-1 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
           <div
             className="h-full rounded-full bg-[#222222] transition-all"
-            style={{ width: `${props.isLoadingEngine ? (props.loadProgress?.percent ?? 0) : playedRatio}%` }}
+            style={{
+              width: `${
+                props.isPreparingSpeak
+                  ? (props.loadProgress?.percent ?? 6)
+                  : props.runwayBuffering.buffering && props.isPlaying
+                    ? Math.max(12, runwayPercent)
+                    : playedRatio
+              }%`,
+            }}
           />
         </div>
 
@@ -181,8 +219,10 @@ export function MobileDock(props: ActionCardProps) {
           {renderPrimaryAction()}
 
           <button
+            ref={triggerRef}
             type="button"
             data-testid="mobile-controls-trigger"
+            aria-expanded={sheetOpen}
             onClick={() => setSheetOpen(true)}
             aria-label="Open voice and playback controls"
             className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#DDDDDD] bg-white px-3.5 py-3 text-xs font-semibold text-[#222222]"
@@ -195,6 +235,7 @@ export function MobileDock(props: ActionCardProps) {
 
       {sheetOpen && (
         <div
+          ref={sheetRef}
           role="dialog"
           aria-modal="true"
           aria-label="Voice and playback settings"
@@ -208,10 +249,11 @@ export function MobileDock(props: ActionCardProps) {
             <div className="mb-2 flex items-center justify-between px-2">
               <span className="text-sm font-semibold text-[#222222]">Voice &amp; Audio Controls</span>
               <button
+                ref={closeBtnRef}
                 type="button"
                 aria-label="Close controls"
                 onClick={() => setSheetOpen(false)}
-                className="rounded-full p-2 text-[#717171] hover:bg-[#F7F7F7] hover:text-[#222222]"
+                className="flex h-11 w-11 items-center justify-center rounded-full text-[#717171] hover:bg-[#F7F7F7] hover:text-[#222222]"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>

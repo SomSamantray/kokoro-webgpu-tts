@@ -25,6 +25,7 @@ test.beforeAll(async () => {
       "access-control-allow-origin": "*",
       "access-control-allow-private-network": "true",
       "access-control-allow-methods": "GET, HEAD, OPTIONS",
+      "cross-origin-resource-policy": "cross-origin",
     };
     if (req.method === "OPTIONS") {
       res.writeHead(204, corsHeaders);
@@ -72,6 +73,7 @@ async function routeCachedKokoroAssets(page: Page): Promise<void> {
           location: `${cacheServerBaseUrl}${rel}`,
           "access-control-allow-origin": "*",
           "access-control-allow-private-network": "true",
+          "cross-origin-resource-policy": "cross-origin",
         },
       });
       return;
@@ -115,81 +117,101 @@ function analyzeSpeechWav(wavBytes: Buffer): SpeechMetrics {
     }
   }
   const rms = Math.sqrt(sumSq / Math.max(1, sampleCount));
-  const durationSec = sampleCount / sampleRate;
-  const zeroCrossingRate = zeroCrossings / Math.max(1, sampleCount);
 
-  // Compute 25 ms frame RMS variance (natural speech has syllables & pauses; a flat beep has ~0 std)
-  const frameLen = Math.floor(sampleRate * 0.025);
+  const frameSize = 480;
   const frameRms: number[] = [];
-  for (let start = 0; start + frameLen <= sampleCount; start += frameLen) {
+  for (let off = 0; off + frameSize <= sampleCount; off += frameSize) {
     let fSq = 0;
-    for (let j = 0; j < frameLen; j++) {
-      const v = samples[start + j];
-      fSq += v * v;
+    for (let j = 0; j < frameSize; j++) {
+      const s = samples[off + j];
+      fSq += s * s;
     }
-    frameRms.push(Math.sqrt(fSq / frameLen));
+    frameRms.push(Math.sqrt(fSq / frameSize));
   }
   const meanFrameRms = frameRms.reduce((a, b) => a + b, 0) / Math.max(1, frameRms.length);
   const frameRmsStd = Math.sqrt(
-    frameRms.reduce((a, b) => a + (b - meanFrameRms) ** 2, 0) / Math.max(1, frameRms.length)
+    frameRms.reduce((acc, r) => acc + (r - meanFrameRms) ** 2, 0) / Math.max(1, frameRms.length)
   );
 
-  // Measure multi-band speech energy across 512-pt Hann windows (80-400 Hz, 400-1600 Hz, 1600-5000 Hz)
-  const nFft = 512;
-  const maxWindows = 40;
-  const stride = Math.max(nFft, Math.floor((sampleCount - nFft) / maxWindows));
-  let lowE = 0;
-  let midE = 0;
-  let highE = 0;
-  const binHz = sampleRate / nFft;
-  const kMin = Math.max(1, Math.floor(80 / binHz));
-  const kLowEnd = Math.floor(400 / binHz);
-  const kMidEnd = Math.floor(1600 / binHz);
-  const kHighEnd = Math.min(nFft / 2 - 1, Math.floor(5000 / binHz));
-
-  for (let winStart = 0; winStart + nFft <= sampleCount; winStart += stride) {
-    for (let k = kMin; k <= kHighEnd; k++) {
-      let re = 0;
-      let im = 0;
-      const freqStep = (2 * Math.PI * k) / nFft;
-      for (let n = 0; n < nFft; n++) {
-        const w = 0.5 * (1 - Math.cos((2 * Math.PI * n) / nFft));
-        const x = samples[winStart + n] * w;
-        const ang = freqStep * n;
-        re += x * Math.cos(ang);
-        im -= x * Math.sin(ang);
-      }
-      const p = re * re + im * im;
-      if (k <= kLowEnd) lowE += p;
-      else if (k <= kMidEnd) midE += p;
-      else highE += p;
+  const N = 512;
+  const activeStarts: number[] = [];
+  const activeThresholdSq = Math.max(1e-5, (rms * 0.5) ** 2 * N);
+  let bestFrameStart = 0;
+  let bestFrameEnergy = -1;
+  for (let off = 0; off + N <= sampleCount; off += N) {
+    let e = 0;
+    for (let j = 0; j < N; j++) e += samples[off + j] * samples[off + j];
+    if (e > bestFrameEnergy) {
+      bestFrameEnergy = e;
+      bestFrameStart = off;
+    }
+    if (e >= activeThresholdSq) {
+      activeStarts.push(off);
     }
   }
-  const totalBand = Math.max(1e-12, lowE + midE + highE);
+  const selectedStarts: number[] = [];
+  if (activeStarts.length === 0) {
+    selectedStarts.push(bestFrameStart);
+  } else {
+    const maxFrames = 16;
+    const step = Math.max(1, Math.floor(activeStarts.length / maxFrames));
+    for (let idx = 0; idx < activeStarts.length && selectedStarts.length < maxFrames; idx += step) {
+      selectedStarts.push(activeStarts[idx]);
+    }
+  }
+
+  const hann = new Float32Array(N);
+  for (let n = 0; n < N; n++) {
+    hann[n] = 0.5 - 0.5 * Math.cos((2 * Math.PI * n) / (N - 1));
+  }
+
+  let lowEnergy = 0;
+  let midEnergy = 0;
+  let highEnergy = 0;
+  const binHz = sampleRate / N;
+  const maxBin = Math.floor(8000 / binHz);
+  for (const frameStart of selectedStarts) {
+    for (let k = 1; k <= maxBin; k++) {
+      let re = 0;
+      let im = 0;
+      const w = (-2 * Math.PI * k) / N;
+      for (let n = 0; n < N; n++) {
+        const x = samples[frameStart + n] * hann[n];
+        re += x * Math.cos(w * n);
+        im += x * Math.sin(w * n);
+      }
+      const power = re * re + im * im;
+      const freq = k * binHz;
+      if (freq < 400) lowEnergy += power;
+      else if (freq < 3000) midEnergy += power;
+      else highEnergy += power;
+    }
+  }
+  const totalBand = Math.max(1e-12, lowEnergy + midEnergy + highEnergy);
 
   return {
     sampleRate,
-    durationSec,
+    durationSec: sampleCount / sampleRate,
     rms,
     peak,
     frameRmsStd,
-    lowBandRatio: lowE / totalBand,
-    midBandRatio: midE / totalBand,
-    highBandRatio: highE / totalBand,
-    zeroCrossingRate,
+    lowBandRatio: lowEnergy / totalBand,
+    midBandRatio: midEnergy / totalBand,
+    highBandRatio: highEnergy / totalBand,
+    zeroCrossingRate: zeroCrossings / Math.max(1, sampleCount),
   };
 }
 
-function assertRealHumanSpeech(metrics: SpeechMetrics, label: string, minDurationSec = 1.0): void {
+function assertRealHumanSpeech(metrics: SpeechMetrics, label: string, minDurationSec: number): void {
   console.log(
     `[SpeechCheck ${label}] dur=${metrics.durationSec.toFixed(2)}s rms=${metrics.rms.toFixed(4)} peak=${metrics.peak.toFixed(3)} envStd=${metrics.frameRmsStd.toFixed(4)} zcr=${metrics.zeroCrossingRate.toFixed(4)} bands(L/M/H)=${(metrics.lowBandRatio * 100).toFixed(1)}%/${(metrics.midBandRatio * 100).toFixed(1)}%/${(metrics.highBandRatio * 100).toFixed(1)}%`
   );
+  expect(metrics.sampleRate).toBe(24000);
   expect(metrics.durationSec).toBeGreaterThanOrEqual(minDurationSec);
   expect(metrics.rms).toBeGreaterThan(0.02);
   expect(metrics.rms).toBeLessThan(0.5);
   expect(metrics.peak).toBeGreaterThan(0.15);
   expect(metrics.frameRmsStd).toBeGreaterThan(0.015);
-  // Real human speech has formant energy in 400-5000 Hz (a pure 155 Hz beep has ~0% mid/high band energy)
   expect(metrics.midBandRatio + metrics.highBandRatio).toBeGreaterThan(0.10);
   expect(metrics.zeroCrossingRate).toBeGreaterThan(0.02);
 }
@@ -261,8 +283,8 @@ async function installWebAudioSpy(page: Page): Promise<void> {
   });
 }
 
-test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => {
-  test("loads real Kokoro-82M on WebGPU with consent, streams English speech, jumps paragraphs, exports real speech WAV, and hydrates from OPFS", async ({
+test.describe("Kokoro-82M WebGPU TTS — Fluid Studio Playback & End-to-End Flows", () => {
+  test("single-click Speak streams fluid English speech on WebGPU with zero download jargon, keeps 10,000 intact, jumps paragraphs, exports WAV, and hydrates from OPFS", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -278,10 +300,19 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
 
-    await expect(page.getByTestId("load-engine-btn")).toContainText(/~\d+ MB/);
+    // Multi-threaded WASM enabled via COOP/COEP credentialless
+    const crossOriginIsolated = await page.evaluate(() => self.crossOriginIsolated);
+    expect(crossOriginIsolated).toBe(true);
+
+    // Premium single-click Speak UX: no "Load local voice engine", no "Downloading", no MB/WebGPU jargon!
+    await expect(page.getByTestId("speak-btn")).toBeVisible();
+    await expect(page.getByTestId("speak-btn")).toContainText("Speak");
+    await expect(page.getByTestId("execution-footer")).toContainText("Private · On-Device");
+    const initialBodyText = await page.locator("body").innerText();
+    expect(initialBodyText).not.toMatch(/Downloading|326 MB|92 MB|Load local voice engine|WebGPU|Local CPU fallback/i);
     expect(modelRequests).toHaveLength(0);
 
-    // AudioContext must NOT be created before a user gesture (mobile autoplay lock prevention)
+    // AudioContext must NOT be created before a user gesture
     const preGestureAudio = await page.evaluate(() => (window as unknown as { __audioSpy: { ctxCount: number } }).__audioSpy);
     expect(preGestureAudio.ctxCount).toBe(0);
 
@@ -289,18 +320,16 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await expect(page.getByTestId("word-count")).toContainText("/ 10,000 words");
     await page.screenshot({ path: "test-results/desktop-idle.png", fullPage: false });
 
-    await page.getByTestId("load-engine-btn").click();
-    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
+    // Single click on Speak prepares studio voice seamlessly and speaks starter passage (with "10,000 words" intact!)
+    await page.getByTestId("speak-btn").click();
+    await expect(page.getByTestId("listen-canvas")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
     expect(modelRequests.length).toBeGreaterThanOrEqual(1);
 
-    await page.getByTestId("text-editor").fill(
-      "Hello world! Kokoro is running locally right inside your browser.\n\nThis second paragraph verifies smooth streaming and paragraph jumping."
-    );
-    await page.getByTestId("speak-btn").click();
-    await expect(page.getByTestId("listen-canvas")).toBeVisible();
-    await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
+    // Verify "10,000 words" in starter text is spoken intact inside active-clause (never split into "10," / "000")
+    await expect(page.getByTestId("active-clause")).toContainText("10,000 words", { timeout: 15_000 });
 
-    // Wait for at least one real speech AudioBuffer to be scheduled onto native Web Audio
+    // Wait for real speech AudioBuffer scheduled onto native Web Audio
     await expect
       .poll(
         async () =>
@@ -373,16 +402,18 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     expect(dlPath).toBeTruthy();
     const wavBytes = await readFile(dlPath!);
     await writeFile("test-results/real-en-webgpu.wav", wavBytes);
-    assertRealHumanSpeech(analyzeSpeechWav(wavBytes), "EN-WebGPU", 3.0);
+    assertRealHumanSpeech(analyzeSpeechWav(wavBytes), "EN-WebGPU", 4.0);
     await expect(page.getByTestId("direct-wav-link")).toBeVisible();
 
     await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.getByTestId("text-editor")).toBeVisible();
 
-    // Warm reload hydrates from OPFS with ZERO new .onnx network downloads
+    // Warm reload hydrates silently from OPFS and speaks immediately with ZERO new .onnx network downloads!
     const requestsBeforeReload = modelRequests.length;
     await page.reload();
-    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 30_000 });
+    await page.getByTestId("speak-btn").click();
+    await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
     expect(modelRequests.length).toBe(requestsBeforeReload);
     expect(pageErrors).toEqual([]);
   });
@@ -397,10 +428,8 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
-    await page.getByTestId("load-engine-btn").click();
-    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
 
-    // Hindi synthesis + real speech WAV check
+    // Hindi synthesis + real speech WAV check (single-click Download prepares seamlessly!)
     await page.getByTestId("lang-hi").click();
     await expect(page.getByTestId("voice-select")).toContainText("Ananya");
     await page.getByTestId("text-editor").fill("नमस्ते दुनिया। यह आवाज़ सीधे आपके ब्राउज़र में चल रही है।");
@@ -424,7 +453,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await writeFile("test-results/real-zh-webgpu.wav", zhWav);
     assertRealHumanSpeech(analyzeSpeechWav(zhWav), "ZH-WebGPU", 1.5);
 
-    // Speak + mid-playback pace adjustment continues producing live speech even after initial synthesis caught up
+    // Speak + mid-playback pace adjustment continues producing live speech
     await page.getByTestId("speak-btn").click();
     await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
     await expect
@@ -451,8 +480,6 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await routeCachedKokoroAssets(page);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
-    await page.getByTestId("load-engine-btn").click();
-    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
 
     const enOver = Array.from({ length: 10_200 }, () => "speech").join(" ");
     await page.getByTestId("text-editor").fill(enOver);
@@ -466,7 +493,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await expect(page.getByTestId("speak-btn")).toBeDisabled();
   });
 
-  test("falls back gracefully to Local CPU fallback (Q8 WASM SIMD) with real speech when WebGPU is unavailable", async ({
+  test("falls back gracefully to 4-thread Local CPU (Q8 WASM SIMD) with real speech when WebGPU is unavailable", async ({
     browserName,
   }, testInfo) => {
     void browserName;
@@ -482,11 +509,9 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
       await routeCachedKokoroAssets(page);
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto("/");
-      await expect(page.getByTestId("execution-footer")).toContainText("Local CPU fallback");
-      await expect(page.getByTestId("load-engine-btn")).toContainText("~92 MB");
-
-      await page.getByTestId("load-engine-btn").click();
-      await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
+      expect(await page.evaluate(() => self.crossOriginIsolated)).toBe(true);
+      await expect(page.getByTestId("execution-footer")).toContainText("Private · On-Device");
+      expect(await page.locator("body").innerText()).not.toMatch(/Local CPU fallback|WebGPU|Downloading/i);
 
       await page.getByTestId("text-editor").fill("Local CPU fallback speaks clearly without a GPU.");
       const dlPromise = page.waitForEvent("download", { timeout: 60_000 });
@@ -508,7 +533,6 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
-    await installWebAudioSpy(page);
     await routeCachedKokoroAssets(page);
 
     await page.addInitScript(() => {
@@ -547,28 +571,22 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await expect(page.getByTestId("opfs-degraded-note")).toBeVisible({ timeout: 10_000 });
     await expect(page.getByTestId("download-btn")).toBeDisabled();
 
-    await page.getByTestId("load-engine-btn").click();
-    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByTestId("download-btn")).toBeDisabled();
-
     await page.getByTestId("text-editor").fill("Streaming works cleanly even when storage is restricted.");
     await page.getByTestId("speak-btn").click();
-    await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId("download-btn")).toBeDisabled();
     expect(pageErrors).toEqual([]);
   });
 
-  test("downloads a valid real speech WAV even when Download Audio is clicked before Speak", async ({
+  test("downloads a valid real speech WAV on cold start when Download Audio is clicked before Speak", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
-    await installWebAudioSpy(page);
     await routeCachedKokoroAssets(page);
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
-    await page.getByTestId("load-engine-btn").click();
-    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
 
     await page.getByTestId("voice-select").selectOption("af_bella");
     await page.getByTestId("text-editor").fill("Direct WAV export before Speak works on the first try.");
@@ -583,7 +601,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     expect(pageErrors).toEqual([]);
   });
 
-  test("plays real speech via native Web Audio on Mobile iPhone Safari UA (390x844), shows inline errors + Retry, and opens Controls cleanly", async ({
+  test("plays real speech via native Web Audio on Mobile iPhone Safari UA (390x844), hides download jargon, shows friendly Retry on offline, and opens Controls cleanly", async ({
     browser,
   }, testInfo) => {
     const context = await browser.newContext({
@@ -600,9 +618,11 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
 
     try {
       let blockNetwork = true;
+      let abortedOfflineRequests = 0;
       await installWebAudioSpy(page);
       await page.route(`${HF_PREFIX}**`, async (route) => {
         if (blockNetwork) {
+          abortedOfflineRequests++;
           await route.abort("internetdisconnected");
           return;
         }
@@ -616,6 +636,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
               location: `${cacheServerBaseUrl}${rel}`,
               "access-control-allow-origin": "*",
               "access-control-allow-private-network": "true",
+              "cross-origin-resource-policy": "cross-origin",
             },
           });
           return;
@@ -625,25 +646,32 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
 
       await page.goto("/");
       await expect(page.getByTestId("mobile-bottom-bar")).toBeVisible();
-      await expect(page.getByTestId("mobile-load-btn")).toContainText("~92 MB");
+      await expect(page.getByTestId("mobile-speak-btn")).toContainText("Speak");
+      expect(await page.locator("body").innerText()).not.toMatch(
+        /Downloading|92 MB|326 MB|Load \(|WebGPU|Local CPU fallback/i
+      );
 
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
       expect(overflow).toBe(false);
 
-      // Offline error surfaces visibly in the mobile bottom bar (not hidden in Controls)
-      await page.getByTestId("mobile-load-btn").click();
-      await expect(page.getByTestId("mobile-inline-error")).toBeVisible({ timeout: 15_000 });
+      // Edit text while offline -> silent warmup attempts once, aborts, swallows error, and does NOT re-fire on further edits
+      await page.getByTestId("text-editor").fill("Mobile Safari and Chrome play smooth continuous speech.");
+      await expect.poll(() => abortedOfflineRequests, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+      const abortsAfterFirstEdit = abortedOfflineRequests;
+      await page.getByTestId("text-editor").fill("Mobile Safari and Chrome play smooth continuous speech!");
+      await expect(page.getByTestId("mobile-inline-error")).toHaveCount(0);
+      expect(abortedOfflineRequests).toBe(abortsAfterFirstEdit);
 
-      // Recover via inline mobile Retry button and load Q8 WASM model
+      // Tapping Speak while offline shows friendly error + Retry in the mobile bottom bar
+      await page.getByTestId("mobile-speak-btn").click();
+      await expect(page.getByTestId("mobile-inline-error")).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId("mobile-inline-error")).not.toContainText(/HTTP|huggingface|onnx/i);
+
+      // Recover via inline mobile Retry button -> automatically speaks real audio!
       blockNetwork = false;
       await page.getByTestId("mobile-retry-btn").click();
-      await expect(page.getByTestId("mobile-speak-btn")).toBeVisible({ timeout: 60_000 });
+      await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 60_000 });
       await expect(page.getByTestId("mobile-inline-error")).toHaveCount(0);
-
-      // Speak short sentence on mobile and verify real non-silent AudioBuffer playback
-      await page.getByTestId("text-editor").fill("Mobile Safari and Chrome now play clear studio speech.");
-      await page.getByTestId("mobile-speak-btn").click();
-      await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
 
       await expect
         .poll(
@@ -706,7 +734,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     }
   });
 
-  test("surfaces retryable load error without synthetic fallback when offline, and recovers on Retry", async ({
+  test("surfaces friendly retryable error without synthetic fallback when offline, and recovers on Retry", async ({
     page,
   }) => {
     let blockNetwork = true;
@@ -725,6 +753,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
             location: `${cacheServerBaseUrl}${rel}`,
             "access-control-allow-origin": "*",
             "access-control-allow-private-network": "true",
+            "cross-origin-resource-policy": "cross-origin",
           },
         });
         return;
@@ -734,13 +763,13 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
-    await page.getByTestId("load-engine-btn").click();
+    await page.getByTestId("speak-btn").click();
     await expect(page.getByTestId("load-error")).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByTestId("speak-btn")).toHaveCount(0);
+    await expect(page.getByTestId("load-error")).not.toContainText(/HTTP|huggingface|onnx/i);
 
     blockNetwork = false;
     await page.getByRole("button", { name: "Retry" }).click();
-    await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 60_000 });
     await expect(page.getByTestId("load-error")).toHaveCount(0);
   });
 });

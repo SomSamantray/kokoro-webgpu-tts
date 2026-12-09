@@ -8,10 +8,10 @@ import {
   Loader2,
   Pause,
   Play,
-  Sparkles,
   Volume2,
   X,
 } from "lucide-react";
+import type { AudioBufferingState } from "../audio/controller";
 import type { DeviceCapabilityProfile, ExecutionTier } from "../engine/probe";
 import { LANGUAGE_TABS, voicesForLanguage } from "../engine/voices";
 import type { PrimaryLanguage } from "../g2p/vocab";
@@ -53,17 +53,17 @@ export interface ActionCardProps {
   voiceId: string;
   speed: number;
   profile: DeviceCapabilityProfile | null;
-  modelApproxMb: number;
   opfsPersistent: boolean;
   opfsReason: string | null;
   engineLoaded: boolean;
-  isLoadingEngine: boolean;
+  isPreparingSpeak: boolean;
+  isPreparingExport: boolean;
   loadProgress: { phase: string; percent: number } | null;
   loadError: string | null;
   isPlaying: boolean;
   isPaused: boolean;
   audioBlocked: boolean;
-  bufferingCpu: boolean;
+  runwayBuffering: AudioBufferingState;
   canSpeak: boolean;
   totalClauses: number;
   activeClauseIndex: number;
@@ -76,7 +76,6 @@ export interface ActionCardProps {
   onLanguageChange: (lang: PrimaryLanguage) => void;
   onVoiceChange: (voiceId: string) => void;
   onSpeedChange: (speed: number) => void;
-  onLoadEngine: () => void;
   onRetryError: () => void;
   onDismissExportError: () => void;
   onCancelLoad: () => void;
@@ -98,9 +97,14 @@ export function StickyActionCard(props: ActionCardProps) {
     [props.cachedClauseIndices]
   );
 
+  const runwayPercent =
+    props.runwayBuffering.targetSec > 0
+      ? Math.min(99, Math.round((props.runwayBuffering.bufferedSec / props.runwayBuffering.targetSec) * 100))
+      : 0;
+
   const renderPrimaryAction = () => {
-    if (props.isLoadingEngine) {
-      const progress = props.loadProgress ?? { phase: "Loading local voice engine", percent: 5 };
+    if (props.isPreparingSpeak) {
+      const progress = props.loadProgress ?? { phase: "Preparing studio voice", percent: 6 };
       return (
         <div
           data-testid="load-progress"
@@ -109,7 +113,7 @@ export function StickyActionCard(props: ActionCardProps) {
           <div className="mb-2 flex items-center justify-between text-xs">
             <span className="inline-flex items-center gap-1.5 font-medium text-[#222222]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C]" aria-hidden="true" />
-              {progress.phase}
+              {progress.phase}…
             </span>
             <span className="font-semibold text-[#222222] tabular-nums">
               {progress.percent}%
@@ -135,31 +139,12 @@ export function StickyActionCard(props: ActionCardProps) {
       );
     }
 
-    if (!props.engineLoaded) {
-      return (
-        <div className="space-y-2">
-          <button
-            type="button"
-            data-testid="load-engine-btn"
-            onClick={props.onLoadEngine}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#E31C5F] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#222222] focus-visible:ring-offset-2"
-          >
-            <Sparkles className="h-4 w-4" aria-hidden="true" />
-            Load local voice engine (~{props.modelApproxMb} MB)
-          </button>
-          <p className="text-center text-[11px] text-[#717171]">
-            One-time download &middot; Cached in your browser for instant replay
-          </p>
-        </div>
-      );
-    }
-
     const playbackLabel = props.isPaused ? "Resume" : "Speak";
     return (
       <button
         type="button"
         data-testid="speak-btn"
-        disabled={!props.canSpeak}
+        disabled={!props.canSpeak || props.isPreparingExport}
         onClick={props.onPrimaryPlaybackClick}
         className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3.5 text-sm font-semibold text-white shadow-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#222222] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 ${
           props.isPlaying
@@ -307,12 +292,27 @@ export function StickyActionCard(props: ActionCardProps) {
           </div>
         )}
 
-        {props.bufferingCpu && props.isPlaying && (
+        {props.runwayBuffering.buffering && props.isPlaying && (
           <div
             role="status"
-            className="rounded-lg bg-[#F7F7F7] px-3 py-2 text-center text-xs text-[#484848]"
+            data-testid="runway-buffering"
+            className="rounded-xl bg-[#FAFAFA] px-3.5 py-2.5 text-xs text-[#484848]"
           >
-            Pre-buffering smoothly on local CPU…
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[#222222]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C]" aria-hidden="true" />
+                Composing fluid speech…
+              </span>
+              {runwayPercent > 0 && (
+                <span className="tabular-nums text-[#717171]">{runwayPercent}%</span>
+              )}
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
+              <div
+                className="h-full rounded-full bg-[#222222] transition-all duration-200"
+                style={{ width: `${Math.max(12, runwayPercent)}%` }}
+              />
+            </div>
           </div>
         )}
 
@@ -375,12 +375,12 @@ export function StickyActionCard(props: ActionCardProps) {
           <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#717171] tabular-nums">
             <span>
               {props.totalClauses > 0
-                ? `Clause ${Math.max(0, props.activeClauseIndex + 1)} of ${props.totalClauses}`
-                : "Ready to stream"}
+                ? `Sentence ${Math.max(0, props.activeClauseIndex + 1)} of ${props.totalClauses}`
+                : "Ready to speak"}
             </span>
             <span>
               {props.totalClauses > 0
-                ? `${props.cachedClauseIndices.length}/${props.totalClauses} buffered`
+                ? `${props.cachedClauseIndices.length}/${props.totalClauses} ready`
                 : ""}
             </span>
           </div>
@@ -390,16 +390,18 @@ export function StickyActionCard(props: ActionCardProps) {
           <button
             type="button"
             data-testid="download-btn"
-            disabled={!props.engineLoaded || !props.canSpeak || !props.opfsPersistent || props.isExporting}
+            disabled={!props.canSpeak || !props.opfsPersistent || props.isExporting || props.isPreparingSpeak}
             onClick={props.onDownloadAudio}
             className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#222222] bg-white px-4 py-2.5 text-sm font-semibold text-[#222222] transition-colors hover:bg-[#F7F7F7] disabled:cursor-not-allowed disabled:border-[#DDDDDD] disabled:text-[#9A9A9A]"
           >
             {props.isExporting ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                {props.exportProgress
-                  ? `Preparing audio (${props.exportProgress.completed}/${props.exportProgress.total})…`
-                  : "Preparing audio…"}
+                {props.isPreparingExport
+                  ? `${props.loadProgress?.phase ?? "Preparing studio voice"} (${props.loadProgress?.percent ?? 6}%)…`
+                  : props.exportProgress
+                    ? `Encoding audio (${props.exportProgress.completed}/${props.exportProgress.total})…`
+                    : "Encoding audio…"}
               </>
             ) : (
               <>
@@ -409,12 +411,25 @@ export function StickyActionCard(props: ActionCardProps) {
             )}
           </button>
 
+          {props.isPreparingExport && (
+            <div className="mt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={props.onCancelLoad}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-[#717171] hover:text-[#222222]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                Cancel
+              </button>
+            </div>
+          )}
+
           {!props.opfsPersistent && props.opfsReason && (
             <p
               data-testid="opfs-degraded-note"
               className="mt-2 text-center text-[11px] text-[#717171]"
             >
-              Private or restricted storage detected — live streaming works normally; full audio download is disabled.
+              Private browsing detected — live playback works normally; file export is disabled.
             </p>
           )}
 
@@ -443,7 +458,7 @@ export function StickyActionCard(props: ActionCardProps) {
         <div className="flex items-center justify-between text-xs text-[#717171]">
           <span data-testid="execution-footer" className="inline-flex items-center gap-1.5">
             <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
-            {props.profile?.footerLabel ?? "Detecting local hardware…"}
+            Private · On-Device
           </span>
           <button
             type="button"
@@ -452,7 +467,7 @@ export function StickyActionCard(props: ActionCardProps) {
             onClick={() => setDetailsOpen((v) => !v)}
             className="inline-flex items-center gap-1 font-medium text-[#717171] hover:text-[#222222]"
           >
-            Engine details
+            Studio details
             {detailsOpen ? (
               <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
@@ -468,33 +483,33 @@ export function StickyActionCard(props: ActionCardProps) {
           >
             <div className="flex justify-between">
               <dt className="text-[#717171]">Backend</dt>
-              <dd className="font-mono font-semibold">{props.telemetry.backendUsed ?? props.profile?.tier ?? "probing"}</dd>
+              <dd className="font-mono font-semibold">{props.telemetry.backendUsed ?? props.profile?.tier ?? "ready"}</dd>
             </div>
             <div className="flex justify-between">
               <dt className="text-[#717171]">Device</dt>
-              <dd className="max-w-[170px] truncate text-right">{props.profile?.adapterName ?? "—"}</dd>
+              <dd className="max-w-[160px] truncate font-mono">{props.profile?.adapterName ?? "Local"}</dd>
             </div>
             <div className="flex justify-between">
               <dt className="text-[#717171]">First audio (TTFA)</dt>
-              <dd className="tabular-nums">
+              <dd className="font-mono tabular-nums">
                 {props.telemetry.ttfaMs !== null ? `${props.telemetry.ttfaMs} ms` : "—"}
               </dd>
             </div>
             <div className="flex justify-between">
               <dt className="text-[#717171]">Speed (RTF)</dt>
-              <dd className="tabular-nums">
+              <dd className="font-mono tabular-nums">
                 {props.telemetry.rtf !== null ? `${props.telemetry.rtf.toFixed(1)}x realtime` : "—"}
               </dd>
             </div>
             <div className="flex justify-between">
-              <dt className="text-[#717171]">Engine memory</dt>
-              <dd className="tabular-nums">
+              <dt className="text-[#717171]">Memory</dt>
+              <dd className="font-mono tabular-nums">
                 {props.telemetry.gpuMemoryMb > 0 ? `~${props.telemetry.gpuMemoryMb} MB` : "—"}
               </dd>
             </div>
             <div className="flex justify-between">
               <dt className="text-[#717171]">Local cache</dt>
-              <dd>{props.opfsPersistent ? "OPFS Active" : "Session only"}</dd>
+              <dd className="font-mono">{props.opfsPersistent ? "OPFS Active" : "Session only"}</dd>
             </div>
           </dl>
         )}

@@ -8,8 +8,19 @@ const ortVersion = JSON.parse(
   readFileSync(resolve(process.cwd(), "node_modules/onnxruntime-web/package.json"), "utf8")
 ).version as string;
 
+const isolationHeaders = {
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Embedder-Policy": "credentialless",
+};
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  server: {
+    headers: isolationHeaders,
+  },
+  preview: {
+    headers: isolationHeaders,
+  },
   define: {
     __ORT_VERSION__: JSON.stringify(ortVersion),
   },
