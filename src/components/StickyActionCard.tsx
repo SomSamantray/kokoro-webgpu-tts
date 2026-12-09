@@ -62,6 +62,7 @@ export interface ActionCardProps {
   loadError: string | null;
   isPlaying: boolean;
   isPaused: boolean;
+  isBufferingSpeech: boolean;
   audioBlocked: boolean;
   runwayBuffering: AudioBufferingState;
   canSpeak: boolean;
@@ -112,7 +113,10 @@ export function StickyActionCard(props: ActionCardProps) {
         >
           <div className="mb-2 flex items-center justify-between text-xs">
             <span className="inline-flex items-center gap-1.5 font-medium text-[#222222]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C]" aria-hidden="true" />
+              <Loader2
+                className="h-3.5 w-3.5 animate-spin text-[#FF385C] motion-reduce:animate-none"
+                aria-hidden="true"
+              />
               {progress.phase}…
             </span>
             <span className="font-semibold text-[#222222] tabular-nums">
@@ -140,10 +144,16 @@ export function StickyActionCard(props: ActionCardProps) {
     }
 
     const playbackLabel = props.isPaused ? "Resume" : "Speak";
+    const buttonAriaLabel = props.isBufferingSpeech
+      ? "Preparing speech — cancel playback"
+      : props.isPlaying
+        ? "Pause playback"
+        : playbackLabel;
     return (
       <button
         type="button"
         data-testid="speak-btn"
+        aria-label={buttonAriaLabel}
         disabled={!props.canSpeak || props.isPreparingExport}
         onClick={props.onPrimaryPlaybackClick}
         className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3.5 text-sm font-semibold text-white shadow-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#222222] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 ${
@@ -152,7 +162,12 @@ export function StickyActionCard(props: ActionCardProps) {
             : "bg-[#FF385C] hover:bg-[#E31C5F]"
         }`}
       >
-        {props.isPlaying ? (
+        {props.isBufferingSpeech ? (
+          <>
+            <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            Preparing speech…
+          </>
+        ) : props.isPlaying ? (
           <>
             <Pause className="h-4 w-4" aria-hidden="true" />
             Pause
@@ -292,30 +307,6 @@ export function StickyActionCard(props: ActionCardProps) {
           </div>
         )}
 
-        {props.runwayBuffering.buffering && props.isPlaying && (
-          <div
-            role="status"
-            data-testid="runway-buffering"
-            className="rounded-xl bg-[#FAFAFA] px-3.5 py-2.5 text-xs text-[#484848]"
-          >
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 font-medium text-[#222222]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C]" aria-hidden="true" />
-                Composing fluid speech…
-              </span>
-              {runwayPercent > 0 && (
-                <span className="tabular-nums text-[#717171]">{runwayPercent}%</span>
-              )}
-            </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
-              <div
-                className="h-full rounded-full bg-[#222222] transition-all duration-200"
-                style={{ width: `${Math.max(12, runwayPercent)}%` }}
-              />
-            </div>
-          </div>
-        )}
-
         <div className="pt-1">
           <div
             data-testid="dual-progress-track"
@@ -324,7 +315,20 @@ export function StickyActionCard(props: ActionCardProps) {
             aria-label="Listening progress"
             aria-valuemin={0}
             aria-valuemax={Math.max(1, props.totalClauses)}
-            aria-valuenow={Math.max(0, props.activeClauseIndex + 1)}
+            aria-valuenow={
+              props.isBufferingSpeech || (props.audioBlocked && props.isPlaying)
+                ? 0
+                : Math.max(0, props.activeClauseIndex + 1)
+            }
+            aria-valuetext={
+              props.isBufferingSpeech
+                ? "Preparing speech"
+                : props.audioBlocked && props.isPlaying
+                  ? "Audio waiting for tap"
+                  : props.totalClauses > 0
+                    ? `Sentence ${Math.max(0, props.activeClauseIndex + 1)} of ${props.totalClauses}`
+                    : "Ready to speak"
+            }
             onPointerDown={(e) => {
               if (props.totalClauses <= 0) return;
               const rect = e.currentTarget.getBoundingClientRect();
@@ -367,16 +371,43 @@ export function StickyActionCard(props: ActionCardProps) {
                   />
                 ))}
               <div
-                className="absolute top-0 bottom-0 left-0 rounded-full bg-[#222222] transition-all duration-150"
-                style={{ width: `${playedRatio}%` }}
+                className={`absolute top-0 bottom-0 left-0 rounded-full transition-all duration-150 ${
+                  props.isBufferingSpeech
+                    ? "bg-[#FF385C] animate-pulse motion-reduce:animate-none"
+                    : "bg-[#222222]"
+                }`}
+                style={{
+                  width: `${
+                    props.isBufferingSpeech
+                      ? props.runwayBuffering.buffering
+                        ? Math.max(12, runwayPercent)
+                        : Math.max(12, playedRatio)
+                      : playedRatio
+                  }%`,
+                }}
               />
             </div>
           </div>
           <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#717171] tabular-nums">
-            <span>
-              {props.totalClauses > 0
-                ? `Sentence ${Math.max(0, props.activeClauseIndex + 1)} of ${props.totalClauses}`
-                : "Ready to speak"}
+            <span data-testid="progress-status-label" className="inline-flex items-center gap-1.5">
+              {props.audioBlocked && props.isPlaying ? (
+                <span className="font-medium text-[#222222]">Tap to enable audio playback</span>
+              ) : props.isBufferingSpeech ? (
+                <>
+                  <Loader2
+                    className="h-3 w-3 animate-spin text-[#FF385C] motion-reduce:animate-none"
+                    aria-hidden="true"
+                  />
+                  <span className="font-medium text-[#222222]">
+                    Powering up studio voice…
+                    {props.runwayBuffering.buffering && runwayPercent > 0 ? ` ${runwayPercent}%` : ""}
+                  </span>
+                </>
+              ) : props.totalClauses > 0 ? (
+                `Sentence ${Math.max(0, props.activeClauseIndex + 1)} of ${props.totalClauses}`
+              ) : (
+                "Ready to speak"
+              )}
             </span>
             <span>
               {props.totalClauses > 0
@@ -396,7 +427,7 @@ export function StickyActionCard(props: ActionCardProps) {
           >
             {props.isExporting ? (
               <>
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                 {props.isPreparingExport
                   ? `${props.loadProgress?.phase ?? "Preparing studio voice"} (${props.loadProgress?.percent ?? 6}%)…`
                   : props.exportProgress

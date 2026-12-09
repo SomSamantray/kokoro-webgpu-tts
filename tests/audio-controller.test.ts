@@ -407,4 +407,70 @@ describe("AudioStreamController (universal native-rate gapless playback & iOS un
     const quietRes = polishClausePcm(quiet, sr, "clause", 1.0, true);
     expect(quietRes.pcm.length).toBe(1000);
   });
+
+  it("tracks true audible state, ready buffered audio, and bufferedAheadClauseCount across buffering, pause lookahead, and underrun", async () => {
+    const audibleEvents: boolean[] = [];
+    const ctrl = new AudioStreamController(
+      {
+        onProgress: () => {},
+        onAudibleChange: (audible) => audibleEvents.push(audible),
+      },
+      { isMobile: false }
+    );
+
+    expect(ctrl.isAudible).toBe(false);
+    expect(ctrl.hasReadyBufferedAudio).toBe(false);
+    expect(ctrl.bufferedAheadClauseCount).toBe(0);
+
+    ctrl.resume();
+    await Promise.resolve();
+    // Before any audio chunk arrives, controller is NOT audible!
+    expect(ctrl.isAudible).toBe(false);
+    expect(ctrl.hasReadyBufferedAudio).toBe(false);
+
+    // Enqueue clause 0 -> schedules immediately -> becomes audible!
+    ctrl.enqueueChunk(1, 0, new Float32Array(24000 * 2).fill(0.25), 24000);
+    expect(ctrl.isAudible).toBe(true);
+    expect(ctrl.hasReadyBufferedAudio).toBe(true);
+    expect(audibleEvents).toEqual([true]);
+
+    // Pause -> no longer audible, and lookahead chunks enqueued while paused increase bufferedAheadClauseCount
+    ctrl.pause();
+    expect(ctrl.isAudible).toBe(false);
+    expect(audibleEvents).toEqual([true, false]);
+
+    ctrl.enqueueChunk(1, 1, new Float32Array(24000 * 2).fill(0.25), 24000);
+    ctrl.enqueueChunk(1, 2, new Float32Array(24000 * 2).fill(0.25), 24000);
+    expect(ctrl.bufferedAheadClauseCount).toBe(2);
+    expect(ctrl.hasReadyBufferedAudio).toBe(true);
+
+    // Resume -> immediately audible again without buffering stall
+    ctrl.resume();
+    await Promise.resolve();
+    expect(ctrl.isAudible).toBe(true);
+    expect(audibleEvents).toEqual([true, false, true]);
+
+    // Drain all nodes before markSynthesisComplete (mid-document underrun) -> drops audible back to false
+    for (const s of activeCtx!.createdSources.slice(1)) {
+      s.onended?.();
+    }
+    expect(ctrl.isAudible).toBe(false);
+    expect(audibleEvents.at(-1)).toBe(false);
+
+    // Pre-buffer runway holds chunks: neither audible nor ready-buffered until runway fills
+    ctrl.setPrebufferTargetSec(6, 4);
+    ctrl.enqueueChunk(1, 3, new Float32Array(24000 * 2).fill(0.25), 24000);
+    expect(ctrl.isAudible).toBe(false);
+    expect(ctrl.hasReadyBufferedAudio).toBe(false);
+
+    // Releasing runway with suspended AudioContext: hasReadyBufferedAudio is true while resume wakes,
+    // and audioBlocked clears audible cleanly.
+    activeCtx!.state = "suspended";
+    activeCtx!.resume.mockImplementation(() => new Promise<void>(() => {}));
+    ctrl.setPrebufferTargetSec(0, 0);
+    expect(ctrl.hasReadyBufferedAudio).toBe(true);
+    expect(ctrl.isAudible).toBe(false);
+
+    await ctrl.close();
+  });
 });

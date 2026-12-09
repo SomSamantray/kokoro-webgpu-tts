@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import { BookOpen, PencilLine, RotateCcw, Trash2 } from "lucide-react";
+import { BookOpen, Loader2, PencilLine, RotateCcw, Trash2 } from "lucide-react";
 import {
   formatDuration,
   MAX_WORD_LIMIT,
@@ -19,6 +19,8 @@ interface ReadingCanvasProps {
   clauses: DocumentClause[];
   activeClauseId: number | null;
   isPlaying: boolean;
+  isBufferingSpeech?: boolean;
+  audioBlocked?: boolean;
   onTextChange: (nextText: string) => void;
   onModeChange: (nextMode: CanvasMode) => void;
   onParagraphJump: (paragraphIndex: number) => void;
@@ -34,6 +36,8 @@ export function ReadingCanvas({
   clauses,
   activeClauseId,
   isPlaying,
+  isBufferingSpeech = false,
+  audioBlocked = false,
   onTextChange,
   onModeChange,
   onParagraphJump,
@@ -209,10 +213,22 @@ export function ReadingCanvas({
             data-testid="listen-canvas"
             className="min-h-[380px] space-y-5 sm:min-h-[480px]"
           >
-            <p className="text-xs font-medium text-[#717171]">
-              {isPlaying
-                ? "Listening — click or press Enter on any paragraph to jump there."
-                : "Paused — click any paragraph to resume from that point, or switch to Edit."}
+            <p
+              data-testid="listen-status-banner"
+              className="flex items-center gap-1.5 text-xs font-medium text-[#717171]"
+            >
+              {audioBlocked && isPlaying ? (
+                "Tap to enable audio playback — audio is ready."
+              ) : isBufferingSpeech ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF385C] motion-reduce:animate-none" aria-hidden="true" />
+                  Preparing speech — click any paragraph to switch, or cancel anytime.
+                </>
+              ) : isPlaying ? (
+                "Listening — click or press Enter on any paragraph to jump there."
+              ) : (
+                "Paused — click any paragraph to resume from that point, or switch to Edit."
+              )}
             </p>
             <div className="space-y-4">
               {paragraphs.map((para) => {
@@ -248,7 +264,14 @@ export function ReadingCanvas({
                         <span
                           ref={activeClauseElRef}
                           data-testid="active-clause"
-                          className="rounded-md bg-[#FFE8EC] px-1 py-0.5 font-medium text-[#111111]"
+                          data-buffering={isBufferingSpeech ? "true" : "false"}
+                          className={
+                            isBufferingSpeech
+                              ? "rounded-md border border-[#FF385C]/50 bg-[#FFF8F9] px-1 py-0.5 text-[#222222] animate-pulse motion-reduce:animate-none"
+                              : audioBlocked && isPlaying
+                                ? "rounded-md border border-[#FF385C]/50 bg-[#FFF8F9] px-1 py-0.5 text-[#222222]"
+                                : "rounded-md bg-[#FFE8EC] px-1 py-0.5 font-medium text-[#111111]"
+                          }
                         >
                           {highlighted}
                         </span>

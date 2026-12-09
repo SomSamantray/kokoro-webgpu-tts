@@ -77,6 +77,10 @@ export class ClausePriorityScheduler {
     return null;
   }
 
+  advanceQueuePast(count: number): void {
+    this.queueHead = Math.min(this.queuedAhead.length, Math.max(this.queueHead, count));
+  }
+
   markCached(clauseId: number): void {
     this.cachedIds.add(clauseId);
   }
