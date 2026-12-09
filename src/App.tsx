@@ -19,7 +19,24 @@ import type { PrimaryLanguage } from "./g2p/vocab";
 const MODEL_BASE_URL =
   (import.meta.env.VITE_MODEL_BASE_URL as string | undefined) || DEFAULT_HF_MODEL_BASE_URL;
 
+const HEAD_PREBUFFER_DEBOUNCE_MS = 1500;
+
 type LoadMode = "idle" | "silent" | "active-speak" | "active-export";
+
+interface StagedHeadEntry {
+  key: string;
+  clauses: DocumentClause[];
+  chunks: Map<number, { samples: Float32Array; sampleRate: number }>;
+}
+
+function makeSpeculativeKey(
+  lang: PrimaryLanguage,
+  voice: string,
+  spd: number,
+  txt: string
+): string {
+  return `${lang}|${voice}|${spd}|${txt}`;
+}
 
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
@@ -62,6 +79,8 @@ export function App() {
   const [cachedClauseIndices, setCachedClauseIndices] = useState<number[]>([]);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [isAudible, setIsAudible] = useState<boolean>(false);
+  const [hasStagedStartAudio, setHasStagedStartAudio] = useState<boolean>(false);
   const [audioBlocked, setAudioBlocked] = useState<boolean>(false);
   const [runwayBuffering, setRunwayBuffering] = useState<AudioBufferingState>({
     buffering: false,
@@ -97,6 +116,13 @@ export function App() {
   const loadModeRef = useRef<LoadMode>("idle");
   const lastActiveActionRef = useRef<"speak" | "export">("speak");
   const pendingStartParagraphRef = useRef<number | undefined>(undefined);
+  const pendingHighlightParagraphRef = useRef<number | undefined>(undefined);
+  const playbackOriginRef = useRef<"edit-initial" | "listen-resume">("edit-initial");
+  const everAudibleForCurrentTextRef = useRef<boolean>(false);
+  const userInteractedForPrebufferRef = useRef<boolean>(false);
+  const prebufferTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stagedHeadRef = useRef<StagedHeadEntry | null>(null);
+  const latestIsPlayingRef = useRef<boolean>(isPlaying);
   const prevLanguageRef = useRef<PrimaryLanguage>("en");
   const prevVoiceRef = useRef<string>("af_heart");
   const readyDownloadUrlRef = useRef<string | null>(null);
@@ -124,6 +150,7 @@ export function App() {
   latestSpeedRef.current = speed;
   latestCanSpeakRef.current = canSpeak;
   latestOpfsPersistentRef.current = opfsPersistent;
+  latestIsPlayingRef.current = isPlaying;
 
   const updateLoadMode = useCallback((next: LoadMode) => {
     loadModeRef.current = next;
@@ -148,6 +175,68 @@ export function App() {
   const postToWorker = useCallback((msg: WorkerInboundMessage) => {
     workerRef.current?.postMessage(msg);
   }, []);
+
+  const clearPrebufferTimer = useCallback(() => {
+    if (prebufferTimerRef.current !== null) {
+      clearTimeout(prebufferTimerRef.current);
+      prebufferTimerRef.current = null;
+    }
+  }, []);
+
+  const invalidateStagedHead = useCallback(() => {
+    clearPrebufferTimer();
+    stagedHeadRef.current = null;
+    postToWorker({ type: "cancel-prebuffer" });
+  }, [clearPrebufferTimer, postToWorker]);
+
+  const scheduleHeadPrebuffer = useCallback(
+    (lang: PrimaryLanguage, voice: string, spd: number, txt: string, valid: boolean) => {
+      clearPrebufferTimer();
+      if (
+        !userInteractedForPrebufferRef.current ||
+        !engineLoadedRef.current ||
+        !valid ||
+        latestIsPlayingRef.current ||
+        isLoadingRef.current ||
+        (typeof document !== "undefined" && document.hidden)
+      ) {
+        return;
+      }
+      const key = makeSpeculativeKey(lang, voice, spd, txt);
+      if (stagedHeadRef.current?.key === key && stagedHeadRef.current.chunks.has(0)) {
+        return;
+      }
+      prebufferTimerRef.current = setTimeout(() => {
+        prebufferTimerRef.current = null;
+        if (
+          !userInteractedForPrebufferRef.current ||
+          !engineLoadedRef.current ||
+          !latestCanSpeakRef.current ||
+          latestIsPlayingRef.current ||
+          isLoadingRef.current ||
+          (typeof document !== "undefined" && document.hidden)
+        ) {
+          return;
+        }
+        const liveKey = makeSpeculativeKey(
+          latestLanguageRef.current,
+          latestVoiceIdRef.current,
+          latestSpeedRef.current,
+          latestTextRef.current
+        );
+        if (liveKey !== key) return;
+        postToWorker({
+          type: "prebuffer-head",
+          key: liveKey,
+          text: latestTextRef.current,
+          language: latestLanguageRef.current,
+          voiceId: latestVoiceIdRef.current,
+          speed: latestSpeedRef.current,
+        });
+      }, HEAD_PREBUFFER_DEBOUNCE_MS);
+    },
+    [clearPrebufferTimer, postToWorker]
+  );
 
   const startOrPromoteEngineLoad = useCallback(
     (targetMode: Exclude<LoadMode, "idle">) => {
@@ -213,7 +302,17 @@ export function App() {
         if (snap.drained && synthesisCompleteRef.current) {
           setIsPlaying(false);
           setIsPaused(false);
+          setIsAudible(false);
+          setHasStagedStartAudio(false);
           setRunwayBuffering({ buffering: false, bufferedSec: 0, targetSec: 0 });
+        }
+      },
+      onAudibleChange: (audible) => {
+        if (disposed) return;
+        setIsAudible(audible);
+        if (audible) {
+          everAudibleForCurrentTextRef.current = true;
+          setHasStagedStartAudio(false);
         }
       },
       onBufferingChange: (bufState) => {
@@ -229,6 +328,9 @@ export function App() {
       onBlockedChange: (blocked) => {
         if (!disposed) {
           setAudioBlocked(blocked);
+          if (blocked) {
+            setHasStagedStartAudio(false);
+          }
         }
       },
       onError: (errMsg) => {
@@ -249,6 +351,8 @@ export function App() {
       setLoadProgress(null);
       setIsPlaying(false);
       setIsPaused(false);
+      setIsAudible(false);
+      setHasStagedStartAudio(false);
       setAudioBlocked(false);
       setRunwayBuffering({ buffering: false, bufferedSec: 0, targetSec: 0 });
       setIsExporting(false);
@@ -326,13 +430,20 @@ export function App() {
           if (completedMode === "active-speak" && latestCanSpeakRef.current) {
             const genId = ++playbackGenRef.current;
             synthesisCompleteRef.current = false;
+            pendingHighlightParagraphRef.current = startPara;
+            playbackOriginRef.current =
+              startPara !== undefined && startPara > 0 ? "listen-resume" : "edit-initial";
+            everAudibleForCurrentTextRef.current = false;
             audio.flush(genId);
             audio.resume();
             setMode("listen");
+            setIsAudible(false);
+            setHasStagedStartAudio(false);
             setIsPlaying(true);
             setIsPaused(false);
             setHasSpokenCurrentText(true);
             setExportError(null);
+            setLiveStatusAnnouncement("Preparing speech.");
             worker.postMessage({
               type: "speak",
               text: latestTextRef.current,
@@ -360,6 +471,45 @@ export function App() {
             } satisfies WorkerInboundMessage);
           } else if (completedMode === "active-export") {
             setIsExporting(false);
+          } else if (completedMode === "silent" && userInteractedForPrebufferRef.current) {
+            // If user already edited/selected a voice while silent warmup finished, schedule head-start.
+            const key = makeSpeculativeKey(
+              latestLanguageRef.current,
+              latestVoiceIdRef.current,
+              latestSpeedRef.current,
+              latestTextRef.current
+            );
+            if (prebufferTimerRef.current !== null) {
+              clearTimeout(prebufferTimerRef.current);
+            }
+            prebufferTimerRef.current = setTimeout(() => {
+              prebufferTimerRef.current = null;
+              if (
+                !userInteractedForPrebufferRef.current ||
+                !engineLoadedRef.current ||
+                !latestCanSpeakRef.current ||
+                latestIsPlayingRef.current ||
+                isLoadingRef.current ||
+                (typeof document !== "undefined" && document.hidden)
+              ) {
+                return;
+              }
+              const liveKey = makeSpeculativeKey(
+                latestLanguageRef.current,
+                latestVoiceIdRef.current,
+                latestSpeedRef.current,
+                latestTextRef.current
+              );
+              if (liveKey !== key) return;
+              worker.postMessage({
+                type: "prebuffer-head",
+                key: liveKey,
+                text: latestTextRef.current,
+                language: latestLanguageRef.current,
+                voiceId: latestVoiceIdRef.current,
+                speed: latestSpeedRef.current,
+              } satisfies WorkerInboundMessage);
+            }, HEAD_PREBUFFER_DEBOUNCE_MS);
           }
           break;
         }
@@ -405,18 +555,46 @@ export function App() {
           setOpfsPersistent(false);
           setOpfsReason(msg.reason);
           break;
-        case "clauses-ready":
+        case "clauses-ready": {
           if (msg.generationId !== undefined && msg.generationId < playbackGenRef.current) {
             break;
           }
+          const targetPara = pendingHighlightParagraphRef.current;
+          pendingHighlightParagraphRef.current = undefined;
           synthesisCompleteRef.current = false;
           setHasSpokenCurrentText(true);
           setClauses(msg.clauses);
           setCachedClauseIndices([]);
           if (msg.clauses.length > 0) {
-            setActiveClauseId(msg.clauses[0].clauseId);
+            const targetClause =
+              targetPara !== undefined && targetPara > 0
+                ? (msg.clauses.find((c) => c.paragraphIndex === targetPara) ?? msg.clauses[0])
+                : msg.clauses[0];
+            setActiveClauseId(targetClause.clauseId);
           }
           break;
+        }
+        case "prebuffer-chunk": {
+          const liveKey = makeSpeculativeKey(
+            latestLanguageRef.current,
+            latestVoiceIdRef.current,
+            latestSpeedRef.current,
+            latestTextRef.current
+          );
+          if (msg.key !== liveKey || latestIsPlayingRef.current) break;
+          if (!stagedHeadRef.current || stagedHeadRef.current.key !== msg.key) {
+            stagedHeadRef.current = {
+              key: msg.key,
+              clauses: msg.clauses,
+              chunks: new Map(),
+            };
+          }
+          stagedHeadRef.current.chunks.set(msg.clauseId, {
+            samples: msg.samples,
+            sampleRate: msg.sampleRate,
+          });
+          break;
+        }
         case "runway-target":
           if (msg.generationId < playbackGenRef.current) break;
           audio.setPrebufferTargetSec(msg.targetSec, msg.rebufferSec);
@@ -448,6 +626,8 @@ export function App() {
           if (audio.isDrained) {
             setIsPlaying(false);
             setIsPaused(false);
+            setIsAudible(false);
+            setHasStagedStartAudio(false);
             setRunwayBuffering({ buffering: false, bufferedSec: 0, targetSec: 0 });
           }
           setLiveStatusAnnouncement("Finished speaking document.");
@@ -488,6 +668,19 @@ export function App() {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (disposed) return;
+      const hidden = typeof document !== "undefined" ? document.hidden : false;
+      if (hidden && prebufferTimerRef.current !== null) {
+        clearTimeout(prebufferTimerRef.current);
+        prebufferTimerRef.current = null;
+      }
+      worker.postMessage({ type: "visibility-change", hidden } satisfies WorkerInboundMessage);
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
     const maxTouchPoints = typeof navigator !== "undefined" ? navigator.maxTouchPoints ?? 0 : 0;
     worker.postMessage({
       type: "init",
@@ -497,6 +690,13 @@ export function App() {
 
     return () => {
       disposed = true;
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+      if (prebufferTimerRef.current !== null) {
+        clearTimeout(prebufferTimerRef.current);
+        prebufferTimerRef.current = null;
+      }
       if (readyDownloadUrlRef.current) {
         URL.revokeObjectURL(readyDownloadUrlRef.current);
         readyDownloadUrlRef.current = null;
@@ -542,47 +742,127 @@ export function App() {
     audioRef.current?.resume();
   }, []);
 
+  const isBufferingSpeech = isPlaying && !isAudible && !hasStagedStartAudio && !audioBlocked;
+
   const handlePrimaryPlaybackClick = useCallback(() => {
     if (!canSpeak) return;
     if (!engineLoadedRef.current) {
       // Unlock Web Audio synchronously inside the user tap so iOS/Android autoplay stays open.
       audioRef.current?.unlock({ forPlayback: true });
       pendingStartParagraphRef.current = undefined;
+      playbackOriginRef.current = "edit-initial";
       startOrPromoteEngineLoad("active-speak");
       return;
     }
 
     if (isPlaying) {
+      if (isBufferingSpeech) {
+        const nextGen = ++playbackGenRef.current;
+        audioRef.current?.flush(nextGen);
+        setIsPlaying(false);
+        setIsAudible(false);
+        setHasStagedStartAudio(false);
+        setRunwayBuffering({ buffering: false, bufferedSec: 0, targetSec: 0 });
+        postToWorker({ type: "pause", suppressLookahead: true });
+
+        if (playbackOriginRef.current === "edit-initial" && !everAudibleForCurrentTextRef.current) {
+          setIsPaused(false);
+          setHasSpokenCurrentText(false);
+          setMode("edit");
+          setClauses([]);
+          setActiveClauseId(null);
+          setCachedClauseIndices([]);
+        } else {
+          setIsPaused(true);
+        }
+        setLiveStatusAnnouncement("Playback canceled.");
+        return;
+      }
+
+      const bufferedAhead = audioRef.current?.bufferedAheadClauseCount ?? 0;
       setIsPlaying(false);
       setIsPaused(true);
+      setIsAudible(false);
+      setHasStagedStartAudio(false);
       audioRef.current?.pause();
-      postToWorker({ type: "pause" });
+      postToWorker({
+        type: "pause",
+        bufferedAheadCount: bufferedAhead,
+        suppressLookahead: false,
+      });
       return;
     }
 
     if (isPaused && hasSpokenCurrentText) {
+      playbackOriginRef.current = "listen-resume";
       setMode("listen");
+      audioRef.current?.resume();
+      const readyNow = Boolean(audioRef.current?.hasReadyBufferedAudio);
+      const audibleNow = Boolean(audioRef.current?.isAudible);
+      setHasStagedStartAudio(readyNow && !audibleNow);
+      setIsAudible(audibleNow);
       setIsPlaying(true);
       setIsPaused(false);
-      audioRef.current?.resume();
+      if (!readyNow && !audibleNow) {
+        setLiveStatusAnnouncement("Preparing speech.");
+      }
       postToWorker({ type: "resume" });
       return;
     }
 
+    clearPrebufferTimer();
+    const specKey = makeSpeculativeKey(language, voiceId, speed, text);
+    const staged = stagedHeadRef.current?.key === specKey ? stagedHeadRef.current : null;
+    stagedHeadRef.current = null;
+
     const genId = ++playbackGenRef.current;
     synthesisCompleteRef.current = false;
+    pendingHighlightParagraphRef.current = undefined;
+    playbackOriginRef.current = "edit-initial";
+    everAudibleForCurrentTextRef.current = false;
     audioRef.current?.flush(genId);
     audioRef.current?.resume();
+
+    const skipCachedClauseIds: number[] = [];
+    if (staged && staged.clauses.length > 0 && staged.chunks.has(staged.clauses[0].clauseId)) {
+      for (const c of staged.clauses) {
+        const chunk = staged.chunks.get(c.clauseId);
+        if (!chunk) break;
+        audioRef.current?.enqueueChunk(genId, c.clauseId, chunk.samples, chunk.sampleRate);
+        skipCachedClauseIds.push(c.clauseId);
+      }
+      setClauses(staged.clauses);
+      setActiveClauseId(staged.clauses[0].clauseId);
+    }
+
+    const readyNow = skipCachedClauseIds.length > 0 && Boolean(audioRef.current?.hasReadyBufferedAudio);
+    const audibleNow = Boolean(audioRef.current?.isAudible);
+    setHasStagedStartAudio(readyNow && !audibleNow);
+    setIsAudible(audibleNow);
     setMode("listen");
     setIsPlaying(true);
     setIsPaused(false);
     setHasSpokenCurrentText(true);
     setLoadError(null);
     setExportError(null);
-    postToWorker({ type: "speak", text, language, voiceId, speed, generationId: genId });
+    if (!readyNow && !audibleNow) {
+      setLiveStatusAnnouncement("Preparing speech.");
+    }
+    postToWorker({
+      type: "speak",
+      text,
+      language,
+      voiceId,
+      speed,
+      generationId: genId,
+      speculativeKey: specKey,
+      skipCachedClauseIds: skipCachedClauseIds.length > 0 ? skipCachedClauseIds : undefined,
+    });
   }, [
     canSpeak,
+    clearPrebufferTimer,
     hasSpokenCurrentText,
+    isBufferingSpeech,
     isPaused,
     isPlaying,
     language,
@@ -597,24 +877,49 @@ export function App() {
     (nextMode: CanvasMode) => {
       if (nextMode === "edit") {
         if (isPlaying) {
-          setIsPlaying(false);
-          setIsPaused(true);
-          audioRef.current?.pause();
-          postToWorker({ type: "stop-for-edit", invalidateAudio: false });
+          if (isBufferingSpeech) {
+            const nextGen = ++playbackGenRef.current;
+            audioRef.current?.flush(nextGen);
+            setIsPlaying(false);
+            setIsAudible(false);
+            setHasStagedStartAudio(false);
+            setRunwayBuffering({ buffering: false, bufferedSec: 0, targetSec: 0 });
+            postToWorker({ type: "pause", suppressLookahead: true });
+            if (playbackOriginRef.current === "edit-initial" && !everAudibleForCurrentTextRef.current) {
+              setIsPaused(false);
+              setHasSpokenCurrentText(false);
+              setClauses([]);
+              setActiveClauseId(null);
+              setCachedClauseIndices([]);
+            } else {
+              setIsPaused(true);
+            }
+          } else {
+            setIsPlaying(false);
+            setIsPaused(true);
+            setIsAudible(false);
+            setHasStagedStartAudio(false);
+            audioRef.current?.pause();
+            postToWorker({ type: "stop-for-edit", invalidateAudio: false });
+          }
         }
         setMode("edit");
       } else if (canSpeak) {
         setMode("listen");
       }
     },
-    [canSpeak, isPlaying, postToWorker]
+    [canSpeak, isBufferingSpeech, isPlaying, postToWorker]
   );
 
   const handleTextChange = useCallback(
     (nextText: string) => {
+      userInteractedForPrebufferRef.current = true;
       setText(nextText);
+      latestTextRef.current = nextText;
       pendingStartParagraphRef.current = undefined;
+      everAudibleForCurrentTextRef.current = false;
       clearReadyDownload();
+      invalidateStagedHead();
       maybeWarmupSilently();
       if (hasSpokenCurrentText) {
         const genId = ++playbackGenRef.current;
@@ -623,13 +928,31 @@ export function App() {
         setHasSpokenCurrentText(false);
         setIsPlaying(false);
         setIsPaused(false);
+        setIsAudible(false);
+        setHasStagedStartAudio(false);
+        setRunwayBuffering({ buffering: false, bufferedSec: 0, targetSec: 0 });
         setCachedClauseIndices([]);
         setClauses([]);
         setActiveClauseId(null);
         postToWorker({ type: "stop-for-edit", invalidateAudio: true, generationId: genId });
       }
+      const nextWords = countWords(nextText, latestLanguageRef.current);
+      scheduleHeadPrebuffer(
+        latestLanguageRef.current,
+        latestVoiceIdRef.current,
+        latestSpeedRef.current,
+        nextText,
+        nextWords > 0 && nextWords <= MAX_WORD_LIMIT
+      );
     },
-    [clearReadyDownload, hasSpokenCurrentText, maybeWarmupSilently, postToWorker]
+    [
+      clearReadyDownload,
+      hasSpokenCurrentText,
+      invalidateStagedHead,
+      maybeWarmupSilently,
+      postToWorker,
+      scheduleHeadPrebuffer,
+    ]
   );
 
   const handleParagraphJump = useCallback(
@@ -638,17 +961,24 @@ export function App() {
       if (!engineLoadedRef.current) {
         audioRef.current?.unlock({ forPlayback: true });
         pendingStartParagraphRef.current = paragraphIndex;
+        playbackOriginRef.current = "listen-resume";
         startOrPromoteEngineLoad("active-speak");
         return;
       }
+      invalidateStagedHead();
       const genId = ++playbackGenRef.current;
       synthesisCompleteRef.current = false;
+      playbackOriginRef.current = "listen-resume";
+      pendingHighlightParagraphRef.current = paragraphIndex;
       audioRef.current?.flush(genId);
       audioRef.current?.resume();
       setMode("listen");
+      setIsAudible(false);
+      setHasStagedStartAudio(false);
       setIsPlaying(true);
       setIsPaused(false);
       setLoadError(null);
+      setLiveStatusAnnouncement("Preparing speech.");
 
       if (!hasSpokenCurrentText) {
         setHasSpokenCurrentText(true);
@@ -673,6 +1003,7 @@ export function App() {
       canSpeak,
       clauses,
       hasSpokenCurrentText,
+      invalidateStagedHead,
       language,
       postToWorker,
       speed,
@@ -685,37 +1016,50 @@ export function App() {
   const handleSeekClause = useCallback(
     (clauseIndex: number) => {
       if (!engineLoadedRef.current || clauses.length === 0) return;
+      invalidateStagedHead();
       const clamped = Math.max(0, Math.min(clauses.length - 1, clauseIndex));
       const genId = ++playbackGenRef.current;
       synthesisCompleteRef.current = false;
+      playbackOriginRef.current = "listen-resume";
       audioRef.current?.flush(genId);
       audioRef.current?.resume();
       setMode("listen");
+      setIsAudible(false);
+      setHasStagedStartAudio(false);
       setIsPlaying(true);
       setIsPaused(false);
       setActiveClauseId(clauses[clamped].clauseId);
+      setLiveStatusAnnouncement("Preparing speech.");
       postToWorker({ type: "jump-clause", clauseIndex: clamped, generationId: genId });
     },
-    [clauses, postToWorker]
+    [clauses, invalidateStagedHead, postToWorker]
   );
 
   const handleLanguageChange = useCallback(
     (nextLang: PrimaryLanguage) => {
       if (nextLang === language) return;
+      userInteractedForPrebufferRef.current = true;
       const isStarter = Object.values(STARTER_PASSAGES).includes(text);
+      const nextText = isStarter ? STARTER_PASSAGES[nextLang] : text;
       const nextVoices = voicesForLanguage(nextLang);
       const nextVoiceId = nextVoices[0]?.id ?? "af_heart";
       const genId = ++playbackGenRef.current;
 
       clearReadyDownload();
+      invalidateStagedHead();
       pendingStartParagraphRef.current = undefined;
+      everAudibleForCurrentTextRef.current = false;
       synthesisCompleteRef.current = false;
       setLanguage(nextLang);
       setVoiceId(nextVoiceId);
       latestLanguageRef.current = nextLang;
       latestVoiceIdRef.current = nextVoiceId;
+      latestTextRef.current = nextText;
       setIsPlaying(false);
       setIsPaused(false);
+      setIsAudible(false);
+      setHasStagedStartAudio(false);
+      setRunwayBuffering({ buffering: false, bufferedSec: 0, targetSec: 0 });
       setHasSpokenCurrentText(false);
       setCachedClauseIndices([]);
       setClauses([]);
@@ -725,7 +1069,7 @@ export function App() {
       audioRef.current?.flush(genId);
 
       if (isStarter) {
-        setText(STARTER_PASSAGES[nextLang]);
+        setText(nextText);
       }
 
       if (engineLoadedRef.current) {
@@ -735,25 +1079,46 @@ export function App() {
           voiceId: nextVoiceId,
           generationId: genId,
         });
+        const nextWords = countWords(nextText, nextLang);
+        scheduleHeadPrebuffer(
+          nextLang,
+          nextVoiceId,
+          latestSpeedRef.current,
+          nextText,
+          nextWords > 0 && nextWords <= MAX_WORD_LIMIT
+        );
       } else {
         maybeWarmupSilently();
       }
     },
-    [clearReadyDownload, language, maybeWarmupSilently, postToWorker, text]
+    [
+      clearReadyDownload,
+      invalidateStagedHead,
+      language,
+      maybeWarmupSilently,
+      postToWorker,
+      scheduleHeadPrebuffer,
+      text,
+    ]
   );
 
   const handleVoiceChange = useCallback(
     (nextVoice: string) => {
+      userInteractedForPrebufferRef.current = true;
       setVoiceId(nextVoice);
       latestVoiceIdRef.current = nextVoice;
       setCachedClauseIndices([]);
       clearReadyDownload();
+      invalidateStagedHead();
       if (engineLoadedRef.current && hasSpokenCurrentText) {
         const genId = ++playbackGenRef.current;
         synthesisCompleteRef.current = false;
         audioRef.current?.flush(genId);
+        setIsAudible(false);
+        setHasStagedStartAudio(false);
         if (isPlaying) {
           audioRef.current?.resume();
+          setLiveStatusAnnouncement("Preparing speech.");
         }
         postToWorker({
           type: "update-voice-speed",
@@ -765,30 +1130,46 @@ export function App() {
         });
       } else if (!engineLoadedRef.current) {
         maybeWarmupSilently();
+      } else {
+        scheduleHeadPrebuffer(
+          latestLanguageRef.current,
+          nextVoice,
+          latestSpeedRef.current,
+          latestTextRef.current,
+          latestCanSpeakRef.current
+        );
       }
     },
     [
       activeClauseIndex,
       clearReadyDownload,
       hasSpokenCurrentText,
+      invalidateStagedHead,
       isPlaying,
       maybeWarmupSilently,
       postToWorker,
+      scheduleHeadPrebuffer,
       speed,
     ]
   );
 
   const handleSpeedChange = useCallback(
     (nextSpeed: number) => {
+      userInteractedForPrebufferRef.current = true;
       setSpeed(nextSpeed);
+      latestSpeedRef.current = nextSpeed;
       setCachedClauseIndices([]);
       clearReadyDownload();
+      invalidateStagedHead();
       if (engineLoadedRef.current && hasSpokenCurrentText) {
         const genId = ++playbackGenRef.current;
         synthesisCompleteRef.current = false;
         audioRef.current?.flush(genId);
+        setIsAudible(false);
+        setHasStagedStartAudio(false);
         if (isPlaying) {
           audioRef.current?.resume();
+          setLiveStatusAnnouncement("Preparing speech.");
         }
         postToWorker({
           type: "update-voice-speed",
@@ -798,9 +1179,26 @@ export function App() {
           resumePlayback: isPlaying,
           generationId: genId,
         });
+      } else if (engineLoadedRef.current) {
+        scheduleHeadPrebuffer(
+          latestLanguageRef.current,
+          latestVoiceIdRef.current,
+          nextSpeed,
+          latestTextRef.current,
+          latestCanSpeakRef.current
+        );
       }
     },
-    [activeClauseIndex, clearReadyDownload, hasSpokenCurrentText, isPlaying, postToWorker, voiceId]
+    [
+      activeClauseIndex,
+      clearReadyDownload,
+      hasSpokenCurrentText,
+      invalidateStagedHead,
+      isPlaying,
+      postToWorker,
+      scheduleHeadPrebuffer,
+      voiceId,
+    ]
   );
 
   const handleDownloadAudio = useCallback(() => {
@@ -847,6 +1245,7 @@ export function App() {
     loadError,
     isPlaying,
     isPaused,
+    isBufferingSpeech,
     audioBlocked,
     runwayBuffering,
     canSpeak,
@@ -907,6 +1306,7 @@ export function App() {
             clauses={clauses}
             activeClauseId={activeClauseId}
             isPlaying={isPlaying}
+            isBufferingSpeech={isBufferingSpeech}
             onTextChange={handleTextChange}
             onModeChange={handleModeChange}
             onParagraphJump={handleParagraphJump}

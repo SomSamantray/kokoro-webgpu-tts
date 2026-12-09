@@ -340,6 +340,12 @@ test.describe("Kokoro-82M WebGPU TTS — Fluid Studio Playback & End-to-End Flow
       )
       .toBeGreaterThanOrEqual(1);
 
+    // Once audio is audible, unified UI shows Pause + Sentence 1 of N + solid active-clause (no duplicate runway banner)
+    await expect(page.getByTestId("speak-btn")).toContainText("Pause", { timeout: 10_000 });
+    await expect(page.getByTestId("progress-status-label")).toContainText(/Sentence \d+ of \d+/);
+    await expect(page.getByTestId("active-clause")).toHaveAttribute("data-buffering", "false");
+    await expect(page.getByTestId("runway-buffering")).toHaveCount(0);
+
     const desktopAudio = await page.evaluate(
       () =>
         (window as unknown as {
@@ -408,13 +414,45 @@ test.describe("Kokoro-82M WebGPU TTS — Fluid Studio Playback & End-to-End Flow
     await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.getByTestId("text-editor")).toBeVisible();
 
-    // Warm reload hydrates silently from OPFS and speaks immediately with ZERO new .onnx network downloads!
+    // Warm reload hydrates silently from OPFS, does NOT speculatively synthesize untouched starter text,
+    // and speaks cleanly on click with ZERO new .onnx network downloads!
     const requestsBeforeReload = modelRequests.length;
     await page.reload();
     await expect(page.getByTestId("speak-btn")).toBeVisible({ timeout: 30_000 });
     await page.getByTestId("speak-btn").click();
     await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("speak-btn")).toContainText("Pause", { timeout: 30_000 });
     expect(modelRequests.length).toBe(requestsBeforeReload);
+
+    // Test unified buffering state + cancel-while-buffering back to Edit + head-start pre-render on edited text
+    await page.getByRole("tab", { name: "Edit" }).click();
+    await page.getByTestId("text-editor").fill(
+      "Fresh studio narration begins immediately after preparing the speech buffer with crisp pacing and zero clutter. Second sentence continues smoothly."
+    );
+    // Click Speak immediately (before 1.5s head-start debounce) -> enters unified buffering state
+    await page.getByTestId("speak-btn").click();
+    const btnTextDuringStart = await page.getByTestId("speak-btn").innerText();
+    if (/Preparing speech/i.test(btnTextDuringStart)) {
+      await expect(page.getByTestId("progress-status-label")).toContainText("Powering up studio voice");
+      await expect(page.getByTestId("progress-status-label")).not.toContainText(/Sentence \d+ of/);
+      // Tap Preparing speech to cancel initial unplayed Speak -> returns cleanly to Speak in Edit mode
+      await page.getByTestId("speak-btn").click();
+      await expect(page.getByTestId("text-editor")).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByTestId("speak-btn")).toContainText("Speak");
+    } else {
+      // Very fast GPU finished Sentence 1 before Playwright checked; return to Edit cleanly
+      await page.getByRole("tab", { name: "Edit" }).click();
+    }
+
+    // Wait for intent-gated head-start pre-render (~1.5s debounce + Sentence 1) then click Speak
+    await page.getByTestId("text-editor").fill("Instant studio speech starts cleanly after editing.");
+    await page.waitForTimeout(2600);
+    await page.getByTestId("speak-btn").click();
+    await expect(page.getByTestId("speak-btn")).toContainText("Pause", { timeout: 30_000 });
+    await expect(page.getByTestId("active-clause")).toHaveAttribute("data-buffering", "false", {
+      timeout: 30_000,
+    });
+    expect(await page.locator("body").innerText()).not.toMatch(/Composing fluid speech|speech buffer/i);
     expect(pageErrors).toEqual([]);
   });
 

@@ -13,6 +13,7 @@ export interface AudioBufferingState {
 
 export interface AudioControllerCallbacks {
   onProgress: (snap: AudioProgressSnapshot) => void;
+  onAudibleChange?: (audible: boolean) => void;
   onBufferingChange?: (state: AudioBufferingState) => void;
   onThrottleChange?: (throttled: boolean) => void;
   onBlockedChange?: (blocked: boolean) => void;
@@ -123,6 +124,7 @@ export class AudioStreamController {
   private prebufferTargetSec = 0;
   private rebufferOnUnderrunSec = 0;
   private lastBufferingReported = false;
+  private lastAudibleReported = false;
   private resumeInFlightCount = 0;
   private suspendInFlightCount = 0;
   private blockedTimer: ReturnType<typeof setTimeout> | null = null;
@@ -178,6 +180,7 @@ export class AudioStreamController {
       this.preparingRunway = true;
       this.setThrottled(false);
       this.emitBufferingState(true);
+      this.emitAudibleState();
     }
   }
 
@@ -212,6 +215,47 @@ export class AudioStreamController {
       bufferedSec: this.bufferedSeconds,
       targetSec: this.prebufferTargetSec,
     });
+  }
+
+  private emitAudibleState(): void {
+    const audible = this.isAudible;
+    if (audible === this.lastAudibleReported) return;
+    this.lastAudibleReported = audible;
+    this.callbacks.onAudibleChange?.(audible);
+  }
+
+  get isAudible(): boolean {
+    return (
+      !this.closed &&
+      !this.paused &&
+      !this.preparingRunway &&
+      !this.audioBlocked &&
+      this.activeNodes.length > 0 &&
+      (this.ctx?.state as string) === "running"
+    );
+  }
+
+  /**
+   * True when playable PCM is already staged locally and not gated by a runway wait,
+   * so Speak/Resume can enter playing state without a spinner flash while AudioContext wakes.
+   */
+  get hasReadyBufferedAudio(): boolean {
+    return !this.closed && !this.preparingRunway && (this.activeNodes.length > 0 || this.pendingChunks.length > 0);
+  }
+
+  /**
+   * Number of distinct buffered clauses strictly ahead of the currently active clause.
+   */
+  get bufferedAheadClauseCount(): number {
+    const ahead = new Set<number>();
+    const floorId = this.activeClauseId;
+    for (const node of this.activeNodes) {
+      if (node.clauseId > floorId) ahead.add(node.clauseId);
+    }
+    for (const chunk of this.pendingChunks) {
+      if (chunk.clauseId > floorId) ahead.add(chunk.clauseId);
+    }
+    return ahead.size;
   }
 
   get isDrained(): boolean {
@@ -450,6 +494,7 @@ export class AudioStreamController {
       this.setAudioBlocked(false);
       this.pumpSchedule();
       this.ensureProgressTimer();
+      this.emitAudibleState();
     } else if (
       !this.paused &&
       !this.isDrained &&
@@ -458,6 +503,7 @@ export class AudioStreamController {
     ) {
       this.setAudioBlocked(true);
     }
+    this.emitAudibleState();
   }
 
   private setAudioBlocked(blocked: boolean): void {
@@ -468,6 +514,7 @@ export class AudioStreamController {
     if (this.audioBlocked === blocked) return;
     this.audioBlocked = blocked;
     this.callbacks.onBlockedChange?.(blocked);
+    this.emitAudibleState();
   }
 
   private scheduleBlockedCheck(): void {
@@ -623,6 +670,7 @@ export class AudioStreamController {
         }
         this.updateThrottle();
         this.pumpSchedule();
+        this.emitAudibleState();
         this.emitProgress(true);
         if (this.isDrained) {
           this.stopProgressTimer();
@@ -631,6 +679,7 @@ export class AudioStreamController {
     }
 
     this.updateThrottle();
+    this.emitAudibleState();
     this.emitProgress(false);
   }
 
@@ -698,6 +747,7 @@ export class AudioStreamController {
     if (this.ctx && (this.ctx.state as string) === "running" && this.suspendInFlightCount === 0) {
       this.pumpSchedule();
       this.ensureProgressTimer();
+      this.emitAudibleState();
     } else if (!this.isDrained) {
       this.scheduleBlockedCheck();
     }
@@ -709,6 +759,7 @@ export class AudioStreamController {
     this.suspendRequested = true;
     this.setAudioBlocked(false);
     this.emitBufferingState(false);
+    this.emitAudibleState();
     this.stopProgressTimer();
     if (this.ctx && (this.ctx.state as string) === "running" && this.suspendInFlightCount === 0) {
       this.suspendContext(this.ctx);
@@ -730,6 +781,7 @@ export class AudioStreamController {
     this.lastReportedClauseId = -1;
     this.lastReportedDrained = true;
     this.emitBufferingState(false);
+    this.emitAudibleState();
     this.setAudioBlocked(false);
     this.setThrottled(false);
   }

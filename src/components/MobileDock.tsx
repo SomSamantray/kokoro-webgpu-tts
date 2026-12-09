@@ -106,29 +106,35 @@ export function MobileDock(props: ActionCardProps) {
     }
 
     const playbackLabel = props.isPaused ? "Resume" : "Speak";
+    const buttonAriaLabel = props.isBufferingSpeech
+      ? "Preparing speech — cancel playback"
+      : props.isPlaying
+        ? "Pause playback"
+        : playbackLabel;
     return (
       <button
         type="button"
         data-testid="mobile-speak-btn"
-        aria-label={props.isPlaying ? "Pause playback" : playbackLabel}
+        aria-label={buttonAriaLabel}
         disabled={!props.canSpeak}
         onClick={props.onPrimaryPlaybackClick}
         className={`flex min-w-0 flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-white disabled:opacity-40 ${
           props.isPlaying ? "bg-[#222222]" : "bg-[#FF385C]"
         }`}
       >
-        {props.isPlaying ? (
-          props.runwayBuffering.buffering ? (
-            <>
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
-              <span className="truncate">Composing… {runwayPercent > 0 ? `${runwayPercent}%` : ""}</span>
-            </>
-          ) : (
-            <>
-              <Pause className="h-4 w-4 shrink-0" aria-hidden="true" />
-              Pause
-            </>
-          )
+        {props.isBufferingSpeech ? (
+          <>
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            <span className="truncate">
+              Preparing speech…
+              {props.runwayBuffering.buffering && runwayPercent > 0 ? ` ${runwayPercent}%` : ""}
+            </span>
+          </>
+        ) : props.isPlaying ? (
+          <>
+            <Pause className="h-4 w-4 shrink-0" aria-hidden="true" />
+            Pause
+          </>
         ) : (
           <>
             <Play className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -158,13 +164,19 @@ export function MobileDock(props: ActionCardProps) {
       >
         <div className="mb-2.5 h-1 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
           <div
-            className="h-full rounded-full bg-[#222222] transition-all"
+            className={`h-full rounded-full transition-all ${
+              props.isBufferingSpeech
+                ? "bg-[#FF385C] animate-pulse motion-reduce:animate-none"
+                : "bg-[#222222]"
+            }`}
             style={{
               width: `${
                 props.isPreparingSpeak
                   ? (props.loadProgress?.percent ?? 6)
-                  : props.runwayBuffering.buffering && props.isPlaying
-                    ? Math.max(12, runwayPercent)
+                  : props.isBufferingSpeech
+                    ? props.runwayBuffering.buffering
+                      ? Math.max(12, runwayPercent)
+                      : 18
                     : playedRatio
               }%`,
             }}
