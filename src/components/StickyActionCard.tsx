@@ -9,6 +9,7 @@ import {
   Pause,
   Play,
   Sparkles,
+  Volume2,
   X,
 } from "lucide-react";
 import type { DeviceCapabilityProfile, ExecutionTier } from "../engine/probe";
@@ -61,6 +62,7 @@ export interface ActionCardProps {
   loadError: string | null;
   isPlaying: boolean;
   isPaused: boolean;
+  audioBlocked: boolean;
   bufferingCpu: boolean;
   canSpeak: boolean;
   totalClauses: number;
@@ -69,13 +71,17 @@ export interface ActionCardProps {
   isExporting: boolean;
   exportProgress: { completed: number; total: number } | null;
   exportError: string | null;
+  readyDownload: { url: string; filename: string } | null;
   telemetry: EngineTelemetry;
   onLanguageChange: (lang: PrimaryLanguage) => void;
   onVoiceChange: (voiceId: string) => void;
   onSpeedChange: (speed: number) => void;
   onLoadEngine: () => void;
+  onRetryError: () => void;
+  onDismissExportError: () => void;
   onCancelLoad: () => void;
   onPrimaryPlaybackClick: () => void;
+  onUnlockAudio: () => void;
   onSeekClause: (clauseIndex: number) => void;
   onDownloadAudio: () => void;
 }
@@ -269,6 +275,18 @@ export function StickyActionCard(props: ActionCardProps) {
       <div className="mt-5 space-y-3">
         {renderPrimaryAction()}
 
+        {props.audioBlocked && props.isPlaying && (
+          <button
+            type="button"
+            data-testid="unmute-audio-btn"
+            onClick={props.onUnlockAudio}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#222222] bg-[#FFF8F6] px-3.5 py-2.5 text-xs font-semibold text-[#222222] transition-colors hover:bg-[#FFE4E8]"
+          >
+            <Volume2 className="h-4 w-4 text-[#FF385C]" aria-hidden="true" />
+            Tap to enable audio playback
+          </button>
+        )}
+
         {props.loadError && (
           <div
             role="alert"
@@ -281,10 +299,10 @@ export function StickyActionCard(props: ActionCardProps) {
             </span>
             <button
               type="button"
-              onClick={props.onLoadEngine}
+              onClick={props.onRetryError}
               className="shrink-0 font-semibold underline underline-offset-2"
             >
-              Retry
+              {props.engineLoaded ? "Dismiss" : "Retry"}
             </button>
           </div>
         )}
@@ -307,11 +325,24 @@ export function StickyActionCard(props: ActionCardProps) {
             aria-valuemin={0}
             aria-valuemax={Math.max(1, props.totalClauses)}
             aria-valuenow={Math.max(0, props.activeClauseIndex + 1)}
-            onClick={(e) => {
+            onPointerDown={(e) => {
               if (props.totalClauses <= 0) return;
               const rect = e.currentTarget.getBoundingClientRect();
+              if (rect.width <= 0) return;
+              e.currentTarget.setPointerCapture?.(e.pointerId);
               const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-              props.onSeekClause(Math.floor(ratio * props.totalClauses));
+              props.onSeekClause(Math.min(props.totalClauses - 1, Math.floor(ratio * props.totalClauses)));
+            }}
+            onPointerMove={(e) => {
+              if (props.totalClauses <= 0 || e.buttons === 0) return;
+              if (!e.currentTarget.hasPointerCapture?.(e.pointerId)) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              if (rect.width <= 0) return;
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+              const nextIdx = Math.min(props.totalClauses - 1, Math.floor(ratio * props.totalClauses));
+              if (nextIdx !== props.activeClauseIndex) {
+                props.onSeekClause(nextIdx);
+              }
             }}
             onKeyDown={(e) => {
               if (props.totalClauses <= 0) return;
@@ -321,23 +352,25 @@ export function StickyActionCard(props: ActionCardProps) {
                 props.onSeekClause(Math.max(0, props.activeClauseIndex - 1));
               }
             }}
-            className="relative h-2.5 w-full cursor-pointer overflow-hidden rounded-full bg-[#EBEBEB]"
+            className="cursor-pointer py-4 -my-3 touch-none"
           >
-            {props.totalClauses > 0 &&
-              cachedRanges.map((range) => (
-                <div
-                  key={`${range.start}-${range.end}`}
-                  className="absolute top-0 bottom-0 bg-[#CCCCCC]"
-                  style={{
-                    left: `${(range.start / props.totalClauses) * 100}%`,
-                    width: `${Math.max(1.5, ((range.end - range.start + 1) / props.totalClauses) * 100)}%`,
-                  }}
-                />
-              ))}
-            <div
-              className="absolute top-0 bottom-0 left-0 rounded-full bg-[#222222] transition-all duration-150"
-              style={{ width: `${playedRatio}%` }}
-            />
+            <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
+              {props.totalClauses > 0 &&
+                cachedRanges.map((range) => (
+                  <div
+                    key={`${range.start}-${range.end}`}
+                    className="absolute top-0 bottom-0 bg-[#CCCCCC]"
+                    style={{
+                      left: `${(range.start / props.totalClauses) * 100}%`,
+                      width: `${Math.max(1.5, ((range.end - range.start + 1) / props.totalClauses) * 100)}%`,
+                    }}
+                  />
+                ))}
+              <div
+                className="absolute top-0 bottom-0 left-0 rounded-full bg-[#222222] transition-all duration-150"
+                style={{ width: `${playedRatio}%` }}
+              />
+            </div>
           </div>
           <div className="mt-1.5 flex items-center justify-between text-[11px] text-[#717171] tabular-nums">
             <span>
@@ -382,6 +415,19 @@ export function StickyActionCard(props: ActionCardProps) {
               className="mt-2 text-center text-[11px] text-[#717171]"
             >
               Private or restricted storage detected — live streaming works normally; full audio download is disabled.
+            </p>
+          )}
+
+          {props.readyDownload && !props.isExporting && (
+            <p className="mt-2 text-center text-xs text-[#484848]">
+              <a
+                href={props.readyDownload.url}
+                download={props.readyDownload.filename}
+                data-testid="direct-wav-link"
+                className="font-semibold text-[#222222] underline underline-offset-2"
+              >
+                Save {props.readyDownload.filename}
+              </a>
             </p>
           )}
 

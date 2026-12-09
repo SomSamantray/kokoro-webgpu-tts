@@ -194,6 +194,73 @@ function assertRealHumanSpeech(metrics: SpeechMetrics, label: string, minDuratio
   expect(metrics.zeroCrossingRate).toBeGreaterThan(0.02);
 }
 
+async function installWebAudioSpy(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const spy = {
+      ctxCount: 0,
+      ctxSampleRate: 0,
+      lastCtxState: "",
+      suspendCalls: 0,
+      resumeCalls: 0,
+      speechBuffers: [] as Array<{ length: number; sampleRate: number; peak: number; rms: number }>,
+    };
+    (window as unknown as { __audioSpy: typeof spy }).__audioSpy = spy;
+
+    const OrigAudioContext = window.AudioContext;
+    if (!OrigAudioContext) return;
+
+    const origStart = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (this: AudioBufferSourceNode, ...args: Parameters<typeof origStart>) {
+      const buf = this.buffer;
+      if (buf && buf.length > 100 && buf.sampleRate === 24000) {
+        const ch = buf.getChannelData(0);
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < ch.length; i++) {
+          const v = ch[i];
+          sumSq += v * v;
+          const a = Math.abs(v);
+          if (a > peak) peak = a;
+        }
+        spy.speechBuffers.push({
+          length: buf.length,
+          sampleRate: buf.sampleRate,
+          peak,
+          rms: Math.sqrt(sumSq / ch.length),
+        });
+      }
+      return origStart.apply(this, args);
+    };
+
+    const PatchedAudioContext = function (this: unknown, options?: AudioContextOptions) {
+      const ctx = new OrigAudioContext(options);
+      spy.ctxCount++;
+      spy.ctxSampleRate = ctx.sampleRate;
+      spy.lastCtxState = ctx.state;
+      ctx.addEventListener("statechange", () => {
+        spy.lastCtxState = ctx.state;
+      });
+      const origSuspend = ctx.suspend.bind(ctx);
+      ctx.suspend = () => {
+        spy.suspendCalls++;
+        return origSuspend().then(() => {
+          spy.lastCtxState = ctx.state;
+        });
+      };
+      const origResume = ctx.resume.bind(ctx);
+      ctx.resume = () => {
+        spy.resumeCalls++;
+        return origResume().then(() => {
+          spy.lastCtxState = ctx.state;
+        });
+      };
+      return ctx;
+    } as unknown as typeof AudioContext;
+    PatchedAudioContext.prototype = OrigAudioContext.prototype;
+    window.AudioContext = PatchedAudioContext;
+  });
+}
+
 test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => {
   test("loads real Kokoro-82M on WebGPU with consent, streams English speech, jumps paragraphs, exports real speech WAV, and hydrates from OPFS", async ({
     page,
@@ -206,12 +273,17 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
       if (req.url().includes(".onnx")) modelRequests.push(req.url());
     });
 
+    await installWebAudioSpy(page);
     await routeCachedKokoroAssets(page);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto("/");
 
     await expect(page.getByTestId("load-engine-btn")).toContainText(/~\d+ MB/);
     expect(modelRequests).toHaveLength(0);
+
+    // AudioContext must NOT be created before a user gesture (mobile autoplay lock prevention)
+    const preGestureAudio = await page.evaluate(() => (window as unknown as { __audioSpy: { ctxCount: number } }).__audioSpy);
+    expect(preGestureAudio.ctxCount).toBe(0);
 
     await expect(page.getByTestId("text-editor")).toBeVisible();
     await expect(page.getByTestId("word-count")).toContainText("/ 10,000 words");
@@ -227,6 +299,49 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await page.getByTestId("speak-btn").click();
     await expect(page.getByTestId("listen-canvas")).toBeVisible();
     await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
+
+    // Wait for at least one real speech AudioBuffer to be scheduled onto native Web Audio
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(
+            () => (window as unknown as { __audioSpy: { speechBuffers: Array<{ peak: number; rms: number }> } }).__audioSpy.speechBuffers.length
+          ),
+        { timeout: 30_000 }
+      )
+      .toBeGreaterThanOrEqual(1);
+
+    const desktopAudio = await page.evaluate(
+      () =>
+        (window as unknown as {
+          __audioSpy: {
+            ctxCount: number;
+            ctxSampleRate: number;
+            lastCtxState: string;
+            speechBuffers: Array<{ length: number; sampleRate: number; peak: number; rms: number }>;
+          };
+        }).__audioSpy
+    );
+    expect(desktopAudio.ctxCount).toBe(1);
+    expect(desktopAudio.ctxSampleRate).not.toBe(24000);
+    expect(desktopAudio.lastCtxState).toBe("running");
+    expect(desktopAudio.speechBuffers[0].peak).toBeGreaterThan(0.15);
+    expect(desktopAudio.speechBuffers[0].rms).toBeGreaterThan(0.02);
+
+    // Pause -> Resume mid-playback suspends and resumes hardware AudioContext cleanly
+    await page.getByTestId("speak-btn").click(); // Pause
+    await expect(page.getByTestId("speak-btn")).toContainText("Resume");
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __audioSpy: { lastCtxState: string; suspendCalls: number } }).__audioSpy))
+      .toMatchObject({ lastCtxState: "suspended" });
+    const pausedSpy = await page.evaluate(() => (window as unknown as { __audioSpy: { suspendCalls: number } }).__audioSpy);
+    expect(pausedSpy.suspendCalls).toBeGreaterThanOrEqual(1);
+
+    await page.getByTestId("speak-btn").click(); // Resume
+    await expect(page.getByTestId("speak-btn")).toContainText("Pause");
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __audioSpy: { lastCtxState: string } }).__audioSpy.lastCtxState))
+      .toBe("running");
 
     await page.getByTestId("paragraph-1").click();
     await expect(page.getByTestId("paragraph-1")).toHaveAttribute("aria-current", "true", {
@@ -259,6 +374,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     const wavBytes = await readFile(dlPath!);
     await writeFile("test-results/real-en-webgpu.wav", wavBytes);
     assertRealHumanSpeech(analyzeSpeechWav(wavBytes), "EN-WebGPU", 3.0);
+    await expect(page.getByTestId("direct-wav-link")).toBeVisible();
 
     await page.getByRole("tab", { name: "Edit" }).click();
     await expect(page.getByTestId("text-editor")).toBeVisible();
@@ -276,6 +392,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
+    await installWebAudioSpy(page);
     await routeCachedKokoroAssets(page);
 
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -307,11 +424,24 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     await writeFile("test-results/real-zh-webgpu.wav", zhWav);
     assertRealHumanSpeech(analyzeSpeechWav(zhWav), "ZH-WebGPU", 1.5);
 
-    // Speak + mid-playback pace adjustment
+    // Speak + mid-playback pace adjustment continues producing live speech even after initial synthesis caught up
     await page.getByTestId("speak-btn").click();
     await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length), {
+        timeout: 30_000,
+      })
+      .toBeGreaterThanOrEqual(1);
+    const buffersBeforePaceChange = await page.evaluate(
+      () => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length
+    );
     await page.getByTestId("speed-1.25").click();
     await expect(page.getByTestId("listen-canvas")).toBeVisible();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length), {
+        timeout: 30_000,
+      })
+      .toBeGreaterThan(buffersBeforePaceChange);
     expect(pageErrors).toEqual([]);
   });
 
@@ -378,6 +508,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
+    await installWebAudioSpy(page);
     await routeCachedKokoroAssets(page);
 
     await page.addInitScript(() => {
@@ -431,6 +562,7 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (e) => pageErrors.push(e.message));
+    await installWebAudioSpy(page);
     await routeCachedKokoroAssets(page);
 
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -451,21 +583,127 @@ test.describe("Kokoro-82M WebGPU TTS — Real Speech & End-to-End Flows", () => 
     expect(pageErrors).toEqual([]);
   });
 
-  test("collapses cleanly to fixed mobile bottom bar and slide-up Controls sheet at 390x844", async ({
-    page,
-  }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto("/");
+  test("plays real speech via native Web Audio on Mobile iPhone Safari UA (390x844), shows inline errors + Retry, and opens Controls cleanly", async ({
+    browser,
+  }, testInfo) => {
+    const context = await browser.newContext({
+      baseURL: testInfo.project.use.baseURL,
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      userAgent:
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+    });
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(e.message));
 
-    await expect(page.getByTestId("mobile-bottom-bar")).toBeVisible();
-    await expect(page.getByTestId("mobile-load-btn")).toBeVisible();
+    try {
+      let blockNetwork = true;
+      await installWebAudioSpy(page);
+      await page.route(`${HF_PREFIX}**`, async (route) => {
+        if (blockNetwork) {
+          await route.abort("internetdisconnected");
+          return;
+        }
+        const url = route.request().url();
+        const rel = url.slice(HF_PREFIX.length).split("?")[0];
+        const localPath = resolveContainedCachePath(rel);
+        if (localPath && existsSync(localPath)) {
+          await route.fulfill({
+            status: 302,
+            headers: {
+              location: `${cacheServerBaseUrl}${rel}`,
+              "access-control-allow-origin": "*",
+              "access-control-allow-private-network": "true",
+            },
+          });
+          return;
+        }
+        await route.continue();
+      });
 
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
-    expect(overflow).toBe(false);
+      await page.goto("/");
+      await expect(page.getByTestId("mobile-bottom-bar")).toBeVisible();
+      await expect(page.getByTestId("mobile-load-btn")).toContainText("~92 MB");
 
-    await page.getByTestId("mobile-controls-trigger").click();
-    await expect(page.getByTestId("mobile-controls-sheet")).toBeVisible();
-    await page.screenshot({ path: "test-results/mobile-sheet.png", fullPage: false });
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+      expect(overflow).toBe(false);
+
+      // Offline error surfaces visibly in the mobile bottom bar (not hidden in Controls)
+      await page.getByTestId("mobile-load-btn").click();
+      await expect(page.getByTestId("mobile-inline-error")).toBeVisible({ timeout: 15_000 });
+
+      // Recover via inline mobile Retry button and load Q8 WASM model
+      blockNetwork = false;
+      await page.getByTestId("mobile-retry-btn").click();
+      await expect(page.getByTestId("mobile-speak-btn")).toBeVisible({ timeout: 60_000 });
+      await expect(page.getByTestId("mobile-inline-error")).toHaveCount(0);
+
+      // Speak short sentence on mobile and verify real non-silent AudioBuffer playback
+      await page.getByTestId("text-editor").fill("Mobile Safari and Chrome now play clear studio speech.");
+      await page.getByTestId("mobile-speak-btn").click();
+      await expect(page.getByTestId("active-clause")).toBeVisible({ timeout: 30_000 });
+
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(
+              () =>
+                (window as unknown as { __audioSpy: { speechBuffers: Array<{ peak: number; rms: number }> } }).__audioSpy
+                  .speechBuffers.length
+            ),
+          { timeout: 30_000 }
+        )
+        .toBeGreaterThanOrEqual(1);
+
+      const mobileAudio = await page.evaluate(
+        () =>
+          (window as unknown as {
+            __audioSpy: {
+              ctxCount: number;
+              ctxSampleRate: number;
+              lastCtxState: string;
+              speechBuffers: Array<{ length: number; sampleRate: number; peak: number; rms: number }>;
+            };
+          }).__audioSpy
+      );
+      console.log("[Mobile Audio Check]", mobileAudio);
+      expect(mobileAudio.ctxCount).toBe(1);
+      expect(mobileAudio.ctxSampleRate).not.toBe(24000);
+      expect(mobileAudio.lastCtxState).toBe("running");
+      expect(mobileAudio.speechBuffers[0].peak).toBeGreaterThan(0.15);
+      expect(mobileAudio.speechBuffers[0].rms).toBeGreaterThan(0.02);
+
+      // Pause -> Resume on mobile bottom bar
+      await page.getByTestId("mobile-speak-btn").click();
+      await expect(page.getByTestId("mobile-speak-btn")).toContainText("Resume");
+      await page.getByTestId("mobile-speak-btn").click();
+      await expect(page.getByTestId("mobile-speak-btn")).toContainText("Pause");
+
+      // Open Controls sheet, change speed mid-playback (verifying new speech buffers schedule!), close with Escape
+      const mobileBuffersBefore = await page.evaluate(
+        () => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length
+      );
+      await page.getByTestId("mobile-controls-trigger").click();
+      await expect(page.getByTestId("mobile-controls-sheet")).toBeVisible();
+      await page.getByTestId("speed-1.25").click();
+      await expect
+        .poll(
+          () =>
+            page.evaluate(
+              () => (window as unknown as { __audioSpy: { speechBuffers: unknown[] } }).__audioSpy.speechBuffers.length
+            ),
+          { timeout: 30_000 }
+        )
+        .toBeGreaterThan(mobileBuffersBefore);
+      await page.screenshot({ path: "test-results/mobile-sheet.png", fullPage: false });
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("mobile-controls-sheet")).toHaveCount(0);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await context.close();
+    }
   });
 
   test("surfaces retryable load error without synthetic fallback when offline, and recovers on Retry", async ({

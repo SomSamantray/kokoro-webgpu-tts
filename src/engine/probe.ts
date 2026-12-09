@@ -27,7 +27,11 @@ export async function probeDeviceCapabilities(
   const ua = env?.userAgent ?? nav?.userAgent ?? "";
   const touchPoints = env?.maxTouchPoints ?? nav?.maxTouchPoints ?? 0;
   const deviceMem = env?.deviceMemoryGb ?? (nav as Navigator & { deviceMemory?: number })?.deviceMemory ?? 8;
-  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || (touchPoints > 1 && deviceMem <= 4);
+  const isIPadDesktopUa = /Macintosh/i.test(ua) && touchPoints > 1;
+  const isMobile =
+    /Android|iPhone|iPad|iPod|Mobile/i.test(ua) ||
+    isIPadDesktopUa ||
+    (touchPoints > 1 && deviceMem <= 4);
 
   const openingMaxChars = isMobile ? 48 : 58;
   const steadyMaxChars = isMobile ? 115 : 165;
@@ -49,6 +53,12 @@ export async function probeDeviceCapabilities(
       footerLabel: "Local CPU fallback",
     },
   });
+
+  // Mobile and iPad browsers always use the compact ~92 MB Q8 WASM model for memory
+  // stability; skip WebGPU adapter probing to avoid mobile GPU hangs and misleading UI labels.
+  if (isMobile) {
+    return makeCpuFallback();
+  }
 
   const gpu = env && "gpu" in env ? env.gpu : nav?.gpu;
   if (!gpu || typeof gpu.requestAdapter !== "function") {

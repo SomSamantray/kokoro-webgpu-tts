@@ -10,7 +10,7 @@
 - **Browser-Native G2P & Clause Streaming**:
   - Permissive browser G2P for US/UK English, Hindi (Devanagari schwa deletion + IPA), and Mandarin Chinese (Pinyin + tone sandhi) matching Kokoro-82M's 115-token vocabulary (`src/g2p/`).
   - `Intl.Segmenter`-based 10,000-word counter (handles space-free CJK) and opening/steady clause splitter (`src/g2p/segmenter.ts`).
-  - Dedicated `AudioWorklet` ring-buffer player (`public/worklets/pcm-player-processor.js`) fed via transferable `MessagePort` chunks so UI stays smooth while synthesizing.
+  - Native-sample-rate gapless `AudioBufferSourceNode` scheduler (`src/audio/controller.ts`) with synchronous iOS/Android gesture unlocking, `audioSession` playback routing, and adaptive backpressure throttling so both desktop and mobile browsers play smoothly without stutters or OOM.
 - **Zero-Copy Local Storage & WAV Export**:
   - Origin Private File System (`OPFS`) caches the model binary, official `[510, 256]` Float32 voice packs (`voices/<id>.bin`), and clause PCM16 slices (`src/storage/opfs.ts`).
   - Streams clause files directly into a downloadable 24 kHz 16-bit PCM WAV `Blob` without copying the full recording into JS heap (`src/storage/wav.ts`).

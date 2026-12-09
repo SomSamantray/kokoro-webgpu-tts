@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Loader2, Pause, Play, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import { AlertCircle, Loader2, Pause, Play, SlidersHorizontal, Sparkles, Volume2, X } from "lucide-react";
 import { computePlayedPercent, StickyActionCard, type ActionCardProps } from "./StickyActionCard";
 
 export function MobileDock(props: ActionCardProps) {
@@ -9,13 +9,38 @@ export function MobileDock(props: ActionCardProps) {
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
-    const onResize = () => {
-      const heightRatio = vv.height / window.innerHeight;
-      setKeyboardOpen(heightRatio < 0.72);
+    const onResize = (e?: Event) => {
+      // Account for pinch-zoom scale and require a focused text input so zooming
+      // on iOS Safari never hides the bottom controls dock.
+      const activeEl =
+        e?.type === "focusout"
+          ? ((e as FocusEvent).relatedTarget as Element | null)
+          : document.activeElement;
+      const activeTag = activeEl?.tagName;
+      const isTextFocused = activeTag === "TEXTAREA" || activeTag === "INPUT";
+      const scaledHeightRatio = (vv.height * (vv.scale || 1)) / window.innerHeight;
+      setKeyboardOpen(isTextFocused && scaledHeightRatio < 0.72);
     };
     vv.addEventListener("resize", onResize);
-    return () => vv.removeEventListener("resize", onResize);
+    window.addEventListener("focusin", onResize);
+    window.addEventListener("focusout", onResize);
+    return () => {
+      vv.removeEventListener("resize", onResize);
+      window.removeEventListener("focusin", onResize);
+      window.removeEventListener("focusout", onResize);
+    };
   }, []);
+
+  useEffect(() => {
+    if (!sheetOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSheetOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sheetOpen]);
 
   if (keyboardOpen && !sheetOpen) return null;
 
@@ -24,10 +49,22 @@ export function MobileDock(props: ActionCardProps) {
   const renderPrimaryAction = () => {
     if (props.isLoadingEngine) {
       return (
-        <div className="flex flex-1 items-center gap-2 rounded-xl bg-[#FAFAFA] px-3.5 py-2.5 text-xs font-medium text-[#222222]">
-          <Loader2 className="h-4 w-4 animate-spin text-[#FF385C]" aria-hidden="true" />
-          <span className="truncate">{props.loadProgress?.phase ?? "Loading…"}</span>
-          <span className="ml-auto tabular-nums">{props.loadProgress?.percent ?? 0}%</span>
+        <div
+          data-testid="mobile-load-progress"
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-[#FAFAFA] px-3.5 py-2 text-xs font-medium text-[#222222]"
+        >
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#FF385C]" aria-hidden="true" />
+          <span className="min-w-0 truncate">{props.loadProgress?.phase ?? "Loading…"}</span>
+          <span className="ml-auto shrink-0 tabular-nums">{props.loadProgress?.percent ?? 0}%</span>
+          <button
+            type="button"
+            aria-label="Cancel download"
+            data-testid="mobile-cancel-load-btn"
+            onClick={props.onCancelLoad}
+            className="-mr-1.5 ml-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#717171] hover:bg-[#EBEBEB] hover:text-[#222222]"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
         </div>
       );
     }
@@ -38,10 +75,10 @@ export function MobileDock(props: ActionCardProps) {
           type="button"
           data-testid="mobile-load-btn"
           onClick={props.onLoadEngine}
-          className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3 text-sm font-semibold text-white"
+          className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-xl bg-[#FF385C] px-4 py-3 text-sm font-semibold text-white"
         >
-          <Sparkles className="h-4 w-4" aria-hidden="true" />
-          Load (~{props.modelApproxMb} MB)
+          <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span className="truncate">Load (~{props.modelApproxMb} MB)</span>
         </button>
       );
     }
@@ -53,18 +90,18 @@ export function MobileDock(props: ActionCardProps) {
         data-testid="mobile-speak-btn"
         disabled={!props.canSpeak}
         onClick={props.onPrimaryPlaybackClick}
-        className={`flex flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-white disabled:opacity-40 ${
+        className={`flex min-w-0 flex-1 items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-white disabled:opacity-40 ${
           props.isPlaying ? "bg-[#222222]" : "bg-[#FF385C]"
         }`}
       >
         {props.isPlaying ? (
           <>
-            <Pause className="h-4 w-4" aria-hidden="true" />
+            <Pause className="h-4 w-4 shrink-0" aria-hidden="true" />
             Pause
           </>
         ) : (
           <>
-            <Play className="h-4 w-4" aria-hidden="true" />
+            <Play className="h-4 w-4 shrink-0" aria-hidden="true" />
             {playbackLabel}
           </>
         )}
@@ -72,11 +109,22 @@ export function MobileDock(props: ActionCardProps) {
     );
   };
 
+  const sheetCardProps: ActionCardProps = {
+    ...props,
+    onPrimaryPlaybackClick: () => {
+      const willStartOrResume = !props.isPlaying;
+      props.onPrimaryPlaybackClick();
+      if (willStartOrResume) {
+        setSheetOpen(false);
+      }
+    },
+  };
+
   return (
-    <div className="lg:hidden">
+    <div>
       <div
         data-testid="mobile-bottom-bar"
-        className="fixed inset-x-0 bottom-0 z-40 border-t border-[#EBEBEB] bg-white/95 px-4 pt-2.5 pb-4 backdrop-blur-md shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
+        className="fixed inset-x-0 bottom-0 z-40 border-t border-[#EBEBEB] bg-white/95 px-4 pt-2.5 pb-[max(1rem,env(safe-area-inset-bottom))] backdrop-blur-md shadow-[0_-4px_20px_rgba(0,0,0,0.06)]"
       >
         <div className="mb-2.5 h-1 w-full overflow-hidden rounded-full bg-[#EBEBEB]">
           <div
@@ -84,6 +132,50 @@ export function MobileDock(props: ActionCardProps) {
             style={{ width: `${props.isLoadingEngine ? (props.loadProgress?.percent ?? 0) : playedRatio}%` }}
           />
         </div>
+
+        {props.audioBlocked && props.isPlaying && (
+          <button
+            type="button"
+            data-testid="mobile-unmute-btn"
+            onClick={props.onUnlockAudio}
+            className="mb-2 flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#222222] bg-[#FFF8F6] px-3 py-2 text-xs font-semibold text-[#222222]"
+          >
+            <Volume2 className="h-3.5 w-3.5 text-[#FF385C]" aria-hidden="true" />
+            Tap to enable audio playback
+          </button>
+        )}
+
+        {(props.loadError || props.exportError) && (
+          <div
+            role="alert"
+            data-testid="mobile-inline-error"
+            className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[#F5C2C7] bg-[#FFF5F5] px-3 py-2 text-xs text-[#9B1C1C]"
+          >
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">{props.loadError ?? props.exportError}</span>
+            </span>
+            {props.loadError ? (
+              <button
+                type="button"
+                data-testid="mobile-retry-btn"
+                onClick={props.onRetryError}
+                className="shrink-0 font-semibold underline underline-offset-2"
+              >
+                {props.engineLoaded ? "Dismiss" : "Retry"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="mobile-dismiss-export-error-btn"
+                onClick={props.onDismissExportError}
+                className="shrink-0 font-semibold underline underline-offset-2"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="flex items-center gap-2.5">
           {renderPrimaryAction()}
@@ -93,7 +185,7 @@ export function MobileDock(props: ActionCardProps) {
             data-testid="mobile-controls-trigger"
             onClick={() => setSheetOpen(true)}
             aria-label="Open voice and playback controls"
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[#DDDDDD] bg-white px-3.5 py-3 text-xs font-semibold text-[#222222]"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#DDDDDD] bg-white px-3.5 py-3 text-xs font-semibold text-[#222222]"
           >
             <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
             Controls
@@ -112,7 +204,7 @@ export function MobileDock(props: ActionCardProps) {
             if (e.target === e.currentTarget) setSheetOpen(false);
           }}
         >
-          <div className="max-h-[88vh] w-full overflow-y-auto rounded-t-3xl bg-white p-4 pb-8 shadow-2xl">
+          <div className="max-h-[88dvh] w-full overflow-y-auto overscroll-contain rounded-t-3xl bg-white p-4 pb-[max(2rem,env(safe-area-inset-bottom))] shadow-2xl">
             <div className="mb-2 flex items-center justify-between px-2">
               <span className="text-sm font-semibold text-[#222222]">Voice &amp; Audio Controls</span>
               <button
@@ -124,7 +216,7 @@ export function MobileDock(props: ActionCardProps) {
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
-            <StickyActionCard {...props} />
+            <StickyActionCard {...sheetCardProps} />
           </div>
         </div>
       )}

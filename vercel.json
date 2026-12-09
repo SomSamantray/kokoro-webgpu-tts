@@ -23,15 +23,9 @@
       "headers": [
         { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
       ]
-    },
-    {
-      "source": "/worklets/(.*)",
-      "headers": [
-        { "key": "Cache-Control", "value": "public, max-age=3600" }
-      ]
     }
   ],
   "rewrites": [
-    { "source": "/((?!ort/|wasm/|worklets/|assets/).*)", "destination": "/index.html" }
+    { "source": "/((?!ort/|wasm/|assets/).*)", "destination": "/index.html" }
   ]
 }

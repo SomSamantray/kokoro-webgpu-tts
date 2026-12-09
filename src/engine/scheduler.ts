@@ -33,10 +33,13 @@ export class ClausePriorityScheduler {
     return this.generationId;
   }
 
-  invalidateRecording(preserveCursor = true): number {
+  invalidateRecording(preserveCursor = true, startClauseIndex?: number): number {
     this.cachedIds.clear();
     this.generationId++;
-    const start = preserveCursor ? Math.min(this.cursorIndex, Math.max(0, this.clauses.length - 1)) : 0;
+    const requested = startClauseIndex !== undefined ? startClauseIndex : this.cursorIndex;
+    const start = preserveCursor
+      ? Math.max(0, Math.min(requested, Math.max(0, this.clauses.length - 1)))
+      : 0;
     this.cursorIndex = start;
     this.rebuildQueueFrom(start);
     return this.generationId;

@@ -340,6 +340,25 @@ describe("ClausePriorityScheduler (jumps, export backfill, invalidation, CPU RTF
     sched.invalidateRecording(true);
     expect(sched.getSnapshot().cachedClauseIds.size).toBe(0);
     expect(sched.nextClauseToSynthesize()?.paragraphIndex).toBe(35);
+
+    sched.invalidateRecording(true, 12);
+    expect(sched.nextClauseToSynthesize()?.paragraphIndex).toBe(12);
+  });
+
+  it("classifies iPadOS desktop-spoofed Macintosh UA with touch points as mobile CPU fallback", async () => {
+    const fakeGpu = {
+      requestAdapter: vi.fn(),
+    } as unknown as GPU;
+    const { profile } = await probeDeviceCapabilities({
+      gpu: fakeGpu,
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+      maxTouchPoints: 5,
+    });
+    expect(profile.isMobile).toBe(true);
+    expect(profile.tier).toBe("wasm-simd");
+    expect(profile.footerLabel).toBe("Local CPU fallback");
+    // Mobile skips WebGPU adapter probing to avoid mobile GPU driver hangs
+    expect(fakeGpu.requestAdapter).not.toHaveBeenCalled();
   });
 
   it("activates pre-buffering guard when WASM SIMD CPU fallback runs below 1.0x real-time", () => {
